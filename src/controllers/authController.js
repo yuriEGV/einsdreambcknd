@@ -41,7 +41,7 @@ export const register = async (req, res) => {
         });
         await user.save();
 
-        const token = jwt.sign({ userId: user._id, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
+        const token = jwt.sign({ userId: user._id, role: user.role }, JWT_SECRET, { expiresIn: '365d' });
 
         // Record login log
         try {
@@ -106,7 +106,7 @@ export const login = async (req, res) => {
         const token = jwt.sign(
             { userId: user._id, role: user.role },
             JWT_SECRET,
-            { expiresIn: '30d' }
+            { expiresIn: '365d' }
         );
 
         try {
@@ -169,7 +169,7 @@ export const googleLogin = async (req, res) => {
             await user.save();
         }
 
-        const token = jwt.sign({ userId: user._id, role: user.role }, JWT_SECRET, { expiresIn: '30d' });
+        const token = jwt.sign({ userId: user._id, role: user.role }, JWT_SECRET, { expiresIn: '365d' });
 
         try {
             await LoginLog.create({
@@ -205,5 +205,32 @@ export const updateConsent = async (req, res) => {
         res.json({ message: 'Consent updated successfully', consentGiven: user.consentGiven });
     } catch (error) {
         res.status(500).json({ message: 'Error updating consent', error: error.message });
+    }
+};
+
+// Re-issue a long-lived token while the current token is still valid
+export const refreshToken = async (req, res) => {
+    try {
+        const user = await User.findById(req.user.userId).select('-password');
+        if (!user) {
+            return res.status(404).json({ message: 'User not found' });
+        }
+        const token = jwt.sign(
+            { userId: user._id, role: user.role },
+            JWT_SECRET,
+            { expiresIn: '365d' }
+        );
+        res.json({
+            token,
+            user: {
+                id: user._id,
+                email: user.email,
+                role: user.role,
+                phone: user.phone,
+                consentGiven: user.consentGiven
+            }
+        });
+    } catch (error) {
+        res.status(500).json({ message: 'Error refreshing token', error: error.message });
     }
 };

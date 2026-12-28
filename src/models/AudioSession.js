@@ -116,8 +116,8 @@ const audioSessionSchema = new mongoose.Schema({
     }
 });
 
-// 5-Day Database Retention TTL: Automatically expire database records after 5 days (432,000 seconds)
-audioSessionSchema.index({ createdAt: 1 }, { expireAfterSeconds: 432000 });
+// NOTE: no hard-coded TTL (see NightSession.js). Optional retention: DATA_RETENTION_DAYS.
+audioSessionSchema.index({ createdAt: 1 });
 
 
 // Pre-save hook to ensure s3Key and storageKey stay in sync for backward compatibility

@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import mongoose from 'mongoose';
 import AudioSession from '../models/AudioSession.js';
+import NightSession from '../models/NightSession.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -514,6 +515,45 @@ export const getNightSession = async (req, res) => {
             totalDuration += (e.duration || 15);
         });
 
+        let nightSessionMeta = null;
+        if (events.length === 0) {
+            const nsQuery = { sessionDate: targetDateStr };
+            if (req.user.role !== 'admin') {
+                nsQuery.userId = req.user.userId;
+            }
+            const ns = await NightSession.findOne(nsQuery).sort({ updatedAt: -1 }).lean();
+            if (ns) {
+                const nsEvents = (ns.correlatedEvents && ns.correlatedEvents.length) ? ns.correlatedEvents : (ns.soundEvents || []);
+                nsEvents.forEach(e => {
+                    const rawT = e.eventType || e.type || 'unknown';
+                    const type = rawT === 'speech' ? 'voice' : rawT;
+                    eventBreakdown[type] = (eventBreakdown[type] || 0) + 1;
+                    totalDuration += (e.duration || 4);
+                });
+                const durMin = ns.sleepSummary?.durationMinutes || Math.round((ns.totalDurationMs || 0) / 60000);
+                if (durMin > 0 && totalDuration === 0) totalDuration = durMin * 60;
+                nightSessionMeta = {
+                    sessionId: ns.sessionId,
+                    startTime: ns.startTime,
+                    endTime: ns.endTime,
+                    score: ns.einsdreamScore?.totalScore ?? null,
+                    durationMinutes: durMin,
+                    eventsCount: nsEvents.length
+                };
+                return res.json({
+                    date: targetDateStr,
+                    range: { start: startDate, end: endDate },
+                    totalEvents: nsEvents.length,
+                    totalDurationSeconds: Math.round(totalDuration),
+                    firstEventAt: ns.startTime,
+                    lastEventAt: ns.endTime,
+                    eventBreakdown,
+                    events: nsEvents,
+                    nightSession: nightSessionMeta
+                });
+            }
+        }
+
         const firstEvent = events[0] ? (events[0].detectedAt || events[0].createdAt) : null;
         const lastEvent = events.length > 0 ? (events[events.length - 1].detectedAt || events[events.length - 1].createdAt) : null;
 
@@ -534,21 +574,26 @@ export const getNightSession = async (req, res) => {
 };
 
 /**
- * Get Comprehensive User Sleep Statistics
+ * Get Comprehensive User Sleep Statistics (combines AudioSession + EinsDream 3.0 NightSession)
  */
 export const getSessionStats = async (req, res) => {
     try {
         const filter = {};
         if (req.user.role !== 'admin') {
             filter.userId = req.user.userId;
+        } else if (req.query.userId) {
+            filter.userId = req.query.userId;
         }
 
-        const allSessions = await AudioSession.find(filter)
-            .sort({ detectedAt: -1, createdAt: -1 })
-            .lean();
+        const [allSessions, nightSessions] = await Promise.all([
+            AudioSession.find(filter).sort({ detectedAt: -1, createdAt: -1 }).lean(),
+            NightSession.find(filter).sort({ sessionDate: -1, updatedAt: -1 }).limit(60).lean()
+        ]);
 
         const totalEvents = allSessions.length;
         let totalDurationSeconds = 0;
+        let totalNightDurationSeconds = 0;
+        let totalNightEvents = 0;
         const typeCounts = {};
         const hourlyDistribution = Array.from({ length: 24 }, (_, i) => ({ hour: i, count: 0 }));
         const dailyDistribution = {};
@@ -571,28 +616,71 @@ export const getSessionStats = async (req, res) => {
             dailyDistribution[dayKey].duration += (s.duration || 15);
         });
 
+        nightSessions.forEach(ns => {
+            const evts = (ns.correlatedEvents && ns.correlatedEvents.length) ? ns.correlatedEvents : (ns.soundEvents || []);
+            const durSec = ns.sleepSummary?.durationMinutes
+                ? ns.sleepSummary.durationMinutes * 60
+                : Math.round((ns.totalDurationMs || 0) / 1000);
+            totalNightDurationSeconds += durSec;
+            totalNightEvents += evts.length;
+
+            const dayKey = ns.sessionDate;
+            if (dayKey) {
+                if (!dailyDistribution[dayKey]) {
+                    dailyDistribution[dayKey] = { date: dayKey, events: 0, duration: 0, score: null };
+                }
+                dailyDistribution[dayKey].events += evts.length;
+                dailyDistribution[dayKey].duration += durSec;
+                if (ns.einsdreamScore?.totalScore !== undefined) {
+                    dailyDistribution[dayKey].score = ns.einsdreamScore.totalScore;
+                }
+            }
+
+            evts.forEach(e => {
+                const rawT = e.eventType || e.type || 'unknown';
+                const t = rawT === 'speech' ? 'voice' : rawT;
+                typeCounts[t] = (typeCounts[t] || 0) + 1;
+                const d = e.timestamp ? new Date(e.timestamp) : null;
+                if (d && !Number.isNaN(d.getTime())) {
+                    hourlyDistribution[d.getHours()].count += 1;
+                }
+            });
+        });
+
         const recentDays = Object.values(dailyDistribution)
             .sort((a, b) => b.date.localeCompare(a.date))
             .slice(0, 7)
             .reverse();
 
+        const latestNightSession = nightSessions[0] || null;
         const today = new Date();
         const yesterday = new Date(today);
         yesterday.setDate(yesterday.getDate() - 1);
-        const lastNightKey = yesterday.toISOString().slice(0, 10);
-        const lastNightData = dailyDistribution[lastNightKey] || dailyDistribution[today.toISOString().slice(0, 10)] || { events: 0, duration: 0 };
+        const yesterdayKey = yesterday.toISOString().slice(0, 10);
+        const todayKey = today.toISOString().slice(0, 10);
+
+        const lastNightKey = latestNightSession?.sessionDate
+            || (dailyDistribution[yesterdayKey] ? yesterdayKey : todayKey);
+        const lastNightData = dailyDistribution[lastNightKey] || { events: 0, duration: 0 };
+
+        const effectiveSeconds = totalNightDurationSeconds > 0 ? totalNightDurationSeconds : totalDurationSeconds;
 
         res.json({
-            totalRecordings: totalEvents,
-            totalDurationSeconds: Math.round(totalDurationSeconds),
-            totalHours: +(totalDurationSeconds / 3600).toFixed(1),
+            totalRecordings: nightSessions.length > 0 ? nightSessions.length : totalEvents,
+            totalNights: nightSessions.length,
+            totalNightEvents,
+            totalAudioClips: totalEvents,
+            totalDurationSeconds: Math.round(effectiveSeconds),
+            totalHours: +(effectiveSeconds / 3600).toFixed(1),
             byType: typeCounts,
             hourlyDistribution,
             recentDaysTrend: recentDays,
+            latestNightDate: latestNightSession?.sessionDate || null,
             lastNight: {
                 date: lastNightKey,
                 eventsCount: lastNightData.events,
-                durationMinutes: Math.round(lastNightData.duration / 60)
+                durationMinutes: Math.round(lastNightData.duration / 60),
+                score: latestNightSession?.einsdreamScore?.totalScore ?? null
             },
             provider
         });
@@ -655,10 +743,33 @@ export const getDiagnosticsStatus = async (req, res) => {
             filter.userId = req.user.userId;
         }
 
-        const [todayEventsCount, latestEvent] = await Promise.all([
+        const [todayEventsCount, latestEvent, totalNightSessions, latestNight] = await Promise.all([
             AudioSession.countDocuments({ ...filter, detectedAt: { $gte: todayStart } }),
-            AudioSession.findOne(filter).sort({ detectedAt: -1, createdAt: -1 }).lean()
+            AudioSession.findOne(filter).sort({ detectedAt: -1, createdAt: -1 }).lean(),
+            NightSession.countDocuments(filter),
+            NightSession.findOne(filter)
+                .sort({ updatedAt: -1, sessionDate: -1 })
+                .populate('userId', 'email')
+                .select('sessionDate userId startTime endTime totalDurationMs sleepSummary.durationMinutes soundEvents einsdreamScore.totalScore updatedAt syncedFromMobile')
+                .lean()
         ]);
+
+        const latestNightEvents = latestNight?.soundEvents || [];
+        const lastNightEvt = latestNightEvents.length > 0 ? latestNightEvents[latestNightEvents.length - 1] : null;
+        const resolvedLatestEvent = latestEvent ? {
+            id: latestEvent._id,
+            eventType: latestEvent.eventType,
+            confidence: latestEvent.confidence,
+            detectedAt: latestEvent.detectedAt || latestEvent.createdAt,
+            duration: latestEvent.duration
+        } : (lastNightEvt ? {
+            id: latestNight._id,
+            eventType: lastNightEvt.eventType || lastNightEvt.type || 'snore',
+            confidence: lastNightEvt.confidence || 90,
+            detectedAt: lastNightEvt.timestamp || latestNight.updatedAt,
+            duration: lastNightEvt.duration || 4,
+            sessionDate: latestNight.sessionDate
+        } : null);
 
         res.json({
             status: 'ONLINE',
@@ -669,18 +780,21 @@ export const getDiagnosticsStatus = async (req, res) => {
                 bucket: process.env.AWS_S3_BUCKET_NAME || process.env.GCS_BUCKET_NAME || 'local_disk'
             },
             database: {
-                connected: true,
-                model: 'AudioSession v2.0'
+                connected: mongoose.connection.readyState === 1,
+                model: 'EinsDream 3.0 (NightSession + AudioSession)'
             },
             metrics: {
                 todayEvents: todayEventsCount,
-                latestEvent: latestEvent ? {
-                    id: latestEvent._id,
-                    eventType: latestEvent.eventType,
-                    confidence: latestEvent.confidence,
-                    detectedAt: latestEvent.detectedAt || latestEvent.createdAt,
-                    duration: latestEvent.duration
-                } : null
+                totalNightSessions,
+                latestNightSession: latestNight ? {
+                    sessionDate: latestNight.sessionDate,
+                    userEmail: latestNight.userId?.email || null,
+                    eventsCount: latestNightEvents.length,
+                    durationMinutes: latestNight.sleepSummary?.durationMinutes || Math.round((latestNight.totalDurationMs || 0) / 60000),
+                    score: latestNight.einsdreamScore?.totalScore ?? null,
+                    syncedAt: latestNight.updatedAt
+                } : null,
+                latestEvent: resolvedLatestEvent
             }
         });
     } catch (error) {

@@ -130,6 +130,10 @@ const nightSessionSchema = new mongoose.Schema({
         remSleepMinutes: { type: Number, default: 0 },
         awakeMinutes: { type: Number, default: 0 },
         sleepEfficiency: { type: Number },
+        efficiencyPercent: { type: Number },
+        deepSleepPercent: { type: Number },
+        snoreCount: { type: Number },
+        coughCount: { type: Number },
         stages: [{
             stage: { type: String, enum: ['awake', 'light', 'deep', 'rem', 'unknown'] },
             startTime: Date,
@@ -174,6 +178,11 @@ const nightSessionSchema = new mongoose.Schema({
         regularityScore: { type: Number, default: 0 }, // 40% weighting
         durationScore: { type: Number, default: 0 }, // 30% weighting
         qualityScore: { type: Number, default: 0 }, // 30% weighting
+        regularidadScore: { type: Number },
+        duracionScore: { type: Number },
+        calidadScore: { type: Number },
+        grade: { type: String },
+        description: { type: String },
         ratingStars: { type: Number, default: 3 }, // 1 - 5 stars
         deficitMinutes: { type: Number, default: 0 }, // +/- min vs target
         irregularityMinutes: { type: Number, default: 0 } // schedule deviation
@@ -185,8 +194,11 @@ const nightSessionSchema = new mongoose.Schema({
         regularity: { type: Number, default: 0 },
         efficiency: { type: Number, default: 0 },
         cardioRecovery: { type: Number, default: 0 },
+        cardioStability: { type: Number },
+        oxygenContinuity: { type: Number },
         acousticPeace: { type: Number, default: 0 },
-        remSleep: { type: Number, default: 0 }
+        remSleep: { type: Number, default: 0 },
+        quality: { type: Number }
     },
     // Advanced Cardiovascular Monitoring
     cardiovascular: {
@@ -201,9 +213,19 @@ const nightSessionSchema = new mongoose.Schema({
     snoreMetrics: {
         snorePercentage: { type: Number, default: 0 },
         totalSnoreMinutes: { type: Number, default: 0 },
+        snoreDurationMinutes: { type: Number, default: 0 },
+        totalSnoreEvents: { type: Number, default: 0 },
         snoreEventsCount: { type: Number, default: 0 },
+        coughEventsCount: { type: Number, default: 0 },
+        peakSnoreDb: { type: Number, default: 0 },
+        maxDb: { type: Number, default: 0 },
         irregularityIndex: { type: Number, default: 0 }
     },
+    quality: { type: String },
+    sleepBreakdown: { type: mongoose.Schema.Types.Mixed },
+    isDualSession: { type: Boolean, default: false },
+    pairRole: { type: String },
+    pairData: { type: mongoose.Schema.Types.Mixed },
     // Privacy Pause Segments (time intervals where recording was muted for user privacy)
     pauseSegments: [{
         pausedAt: { type: Date },
@@ -241,6 +263,10 @@ const nightSessionSchema = new mongoose.Schema({
     // MN-SDR-001 §7.3: valoración subjetiva al despertar, almacenada separada de las mediciones instrumentales
     subjective: {
         restfulness: { type: Number, min: 1, max: 5 },
+        restfulnessScore: { type: Number, min: 1, max: 5 },
+        perceivedQualityScore: { type: Number, min: 1, max: 5 },
+        perceivedSleepLatencyMin: { type: Number, min: 0, max: 240 },
+        rememberedAwakeningsCount: { type: Number, min: 0, max: 50 },
         daytimeSleepiness: { type: Number, min: 1, max: 5 },
         energy: { type: Number, min: 1, max: 5 },
         perceivedInterruptions: { type: Number, min: 0, max: 5 },
@@ -260,7 +286,9 @@ const nightSessionSchema = new mongoose.Schema({
 });
 
 nightSessionSchema.index({ userId: 1, sessionDate: -1 });
-// 5-Day Database Retention TTL: Automatically expire database records after 5 days (432,000 seconds)
-nightSessionSchema.index({ createdAt: 1 }, { expireAfterSeconds: 432000 });
+// NOTE: no TTL here. A hard 5-day TTL used to delete synced nights from the web platform while
+// they still existed on the phone. Optional retention is applied via DATA_RETENTION_DAYS
+// (see src/server.js -> ensureRetentionIndexes). Default: keep data.
+nightSessionSchema.index({ createdAt: 1 });
 
 export default mongoose.model('NightSession', nightSessionSchema);

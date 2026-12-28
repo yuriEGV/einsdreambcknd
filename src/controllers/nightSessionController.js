@@ -163,9 +163,18 @@ export const syncNightSession = async (req, res) => {
         const finalScore = {
             ...(evaluation.einsdreamScore || {}),
             ...(clientScore || {}),
+            regularityScore: clientScore?.regularityScore ?? clientScore?.regularidadScore ?? clientScore?.regularity ?? evaluation.einsdreamScore?.regularityScore ?? 85,
+            durationScore: clientScore?.durationScore ?? clientScore?.duracionScore ?? clientScore?.duration ?? evaluation.einsdreamScore?.durationScore ?? 90,
+            qualityScore: clientScore?.qualityScore ?? clientScore?.calidadScore ?? clientScore?.quality ?? evaluation.einsdreamScore?.qualityScore ?? 85,
             regularidadScore: clientScore?.regularidadScore ?? clientScore?.regularityScore ?? clientScore?.regularity ?? evaluation.einsdreamScore?.regularidadScore ?? 85,
             duracionScore: clientScore?.duracionScore ?? clientScore?.durationScore ?? clientScore?.duration ?? evaluation.einsdreamScore?.duracionScore ?? 90,
             calidadScore: clientScore?.calidadScore ?? clientScore?.qualityScore ?? clientScore?.quality ?? evaluation.einsdreamScore?.calidadScore ?? 85,
+        };
+
+        const normalizedSleepSummary = {
+            ...sleepSummary,
+            durationMinutes: sleepSummary?.durationMinutes || Math.max(1, Math.round(totalDurationMs / 60000)),
+            sleepEfficiency: sleepSummary?.sleepEfficiency ?? sleepSummary?.efficiencyPercent ?? evaluation.sleepBreakdown?.sleepEfficiency ?? 92
         };
 
         const finalDimensions = {
@@ -222,32 +231,39 @@ export const syncNightSession = async (req, res) => {
         const updatedSession = await NightSession.findOneAndUpdate(
             { userId, sessionDate },
             {
-                userId,
-                sessionId: sessionId || `night_${sessionDate.replace(/-/g, '_')}`,
-                sessionDate,
-                startTime: new Date(startTime),
-                endTime: new Date(endTime),
-                totalDurationMs,
-                status: 'completed',
-                healthSource,
-                sleepSummary,
-                heartRateSeries,
-                respiratoryRateSeries,
-                oxygenSaturationSeries,
-                audioEvents: audioEventIds,
-                correlatedEvents: enumeratedEvents,
-                soundEvents: enumeratedEvents,
-                pauseIntervals,
-                pauseSegments: processedPauseSegments,
-                summary: consolidatedSummary,
-                nightSummary: calcSummary,
-                einsdreamScore: finalScore,
-                dimensions: finalDimensions,
-                cardiovascular: finalCardio,
-                snoreMetrics: finalSnore,
-                ...(Number.isFinite(Number(clientTzOffset)) ? { tzOffsetMin: Number(clientTzOffset) } : {}),
-                syncedFromMobile: true,
-                updatedAt: new Date()
+                $set: {
+                    userId,
+                    sessionId: sessionId || `night_${sessionDate.replace(/-/g, '_')}`,
+                    sessionDate,
+                    startTime: new Date(startTime),
+                    endTime: new Date(endTime),
+                    totalDurationMs,
+                    status: 'completed',
+                    healthSource,
+                    sleepSummary: normalizedSleepSummary,
+                    sleepBreakdown: req.body.sleepBreakdown || evaluation.sleepBreakdown,
+                    heartRateSeries,
+                    respiratoryRateSeries,
+                    oxygenSaturationSeries,
+                    audioEvents: audioEventIds,
+                    correlatedEvents: enumeratedEvents,
+                    soundEvents: enumeratedEvents,
+                    pauseIntervals,
+                    pauseSegments: processedPauseSegments,
+                    summary: consolidatedSummary,
+                    nightSummary: calcSummary,
+                    einsdreamScore: finalScore,
+                    dimensions: finalDimensions,
+                    cardiovascular: finalCardio,
+                    snoreMetrics: finalSnore,
+                    ...(req.body.quality ? { quality: req.body.quality } : {}),
+                    ...(req.body.isDualSession !== undefined ? { isDualSession: !!req.body.isDualSession } : {}),
+                    ...(req.body.pairRole ? { pairRole: req.body.pairRole } : {}),
+                    ...(req.body.pairData ? { pairData: req.body.pairData } : {}),
+                    ...(Number.isFinite(Number(clientTzOffset)) ? { tzOffsetMin: Number(clientTzOffset) } : {}),
+                    syncedFromMobile: true,
+                    updatedAt: new Date()
+                }
             },
             { upsert: true, new: true, setDefaultsOnInsert: true }
         );
@@ -316,13 +332,30 @@ export const getNightSessionByDate = async (req, res) => {
         const { date } = req.params;
 
         let query = { sessionDate: date };
+        let session = null;
+        const populateFields = 'storageKey audioUrl duration eventType intensityDb timestamp';
         if (req.user.role !== 'admin') {
             query.userId = userId;
+        } else if (req.query.userId) {
+            query.userId = req.query.userId;
+        } else {
+            // Admin without explicit user: prefer the admin's own night, otherwise the most
+            // recently synced night of any user (avoids a random match between several accounts).
+            session = await NightSession.findOne({ ...query, userId })
+                .populate('audioEvents', populateFields)
+                .lean();
         }
 
-        const session = await NightSession.findOne(query)
-            .populate('audioEvents', 'storageKey audioUrl duration eventType intensityDb timestamp')
-            .lean();
+        if (!session) {
+            session = await NightSession.findOne(query)
+                .sort({ updatedAt: -1 })
+                .populate('audioEvents', populateFields)
+                .populate('userId', 'email role')
+                .lean();
+        } else if (session.userId && typeof session.userId !== 'object') {
+            const owner = await User.findById(session.userId).select('email role').lean();
+            if (owner) session.userId = owner;
+        }
 
         if (!session) {
             return res.status(404).json({
@@ -333,8 +366,9 @@ export const getNightSessionByDate = async (req, res) => {
         // MN-SDR-001: calcula informe completo para esta noche
         let sdrReport = null;
         try {
-            const profile = await SleepProfile.findOne({ userId: session.userId }).lean() || {};
-            const prior = await NightSession.find({ userId: session.userId, sessionDate: { $lt: date } })
+            const ownerId = session.userId?._id || session.userId;
+            const profile = await SleepProfile.findOne({ userId: ownerId }).lean() || {};
+            const prior = await NightSession.find({ userId: ownerId, sessionDate: { $lt: date } })
                 .sort({ sessionDate: -1 })
                 .limit(DEFAULT_CONFIG.refMaxNights + 5)
                 .select(REPORT_FIELDS)
@@ -363,12 +397,56 @@ export const getNightSessionByDate = async (req, res) => {
 };
 
 /**
+ * Lightweight list of synced night dates available to the logged user (web date selector & sync verification).
+ */
+export const getNightSessionDates = async (req, res) => {
+    try {
+        const limit = Math.min(parseInt(req.query.limit) || 90, 365);
+        const query = {};
+        if (req.user.role !== 'admin') {
+            query.userId = req.user.userId;
+        } else if (req.query.userId) {
+            query.userId = req.query.userId;
+        }
+
+        const rows = await NightSession.find(query)
+            .sort({ sessionDate: -1, updatedAt: -1 })
+            .limit(limit)
+            .populate('userId', 'email role')
+            .select('sessionDate userId totalDurationMs sleepSummary.durationMinutes einsdreamScore.totalScore summary nightSummary.totalAudioEvents sdrSnapshot.pattern updatedAt syncedFromMobile')
+            .lean();
+
+        const nights = rows.map((r) => ({
+            sessionDate: r.sessionDate,
+            userId: r.userId?._id || r.userId,
+            userEmail: r.userId?.email || null,
+            eventsCount: r.nightSummary?.totalAudioEvents ?? ((r.summary?.snoreCount || 0) + (r.summary?.coughCount || 0)),
+            durationMinutes: r.sleepSummary?.durationMinutes || Math.round((r.totalDurationMs || 0) / 60000),
+            score: r.einsdreamScore?.totalScore ?? null,
+            pattern: r.sdrSnapshot?.pattern || null,
+            syncedFromMobile: !!r.syncedFromMobile,
+            lastSyncAt: r.updatedAt
+        }));
+
+        res.json({
+            success: true,
+            count: nights.length,
+            latest: nights[0]?.sessionDate || null,
+            nights
+        });
+    } catch (error) {
+        console.error('Error fetching night dates:', error);
+        res.status(500).json({ message: 'Error al obtener las noches disponibles', error: error.message });
+    }
+};
+
+/**
  * Get Night Sessions History (recent nights for trends)
  */
 export const getNightSessionsHistory = async (req, res) => {
     try {
         const userId = req.user.userId;
-        const limit = parseInt(req.query.limit) || 30;
+        const limit = Math.min(parseInt(req.query.limit) || 30, 120);
 
         let query = {};
         if (req.query.userId && req.user.role === 'admin') {
@@ -378,18 +456,26 @@ export const getNightSessionsHistory = async (req, res) => {
         }
 
         const sessions = await NightSession.find(query)
-            .sort({ sessionDate: -1 })
+            .sort({ sessionDate: -1, updatedAt: -1 })
             .limit(limit)
-            .select('sessionId totalDurationMs sessionDate startTime endTime status healthSource sleepSummary nightSummary einsdreamScore dimensions snoreMetrics cardiovascular pauseSegments pauseIntervals soundEvents summary syncedFromMobile correlatedEvents tzOffsetMin subjective sdrSnapshot createdAt')
+            .populate('userId', 'email role')
+            .select('userId sessionId totalDurationMs sessionDate startTime endTime status healthSource sleepSummary sleepBreakdown nightSummary einsdreamScore dimensions snoreMetrics cardiovascular pauseSegments pauseIntervals soundEvents summary quality isDualSession pairRole pairData syncedFromMobile correlatedEvents tzOffsetMin subjective sdrSnapshot createdAt updatedAt')
             .lean();
 
-        // Enriquecer con sdrSnapshot si no lo tiene
-        const profile = await SleepProfile.findOne({ userId }).lean() || {};
+        const ownerIds = [...new Set(sessions.map(s => String(s.userId?._id || s.userId)).filter(Boolean))];
+        const profiles = ownerIds.length > 0
+            ? await SleepProfile.find({ userId: { $in: ownerIds } }).lean()
+            : [];
+        const profileMap = new Map(profiles.map(p => [String(p.userId), p]));
+
         const enriched = sessions.map(s => {
+            const ownerId = String(s.userId?._id || s.userId);
+            const profile = profileMap.get(ownerId) || {};
             let sdr = s.sdrSnapshot;
             if (!sdr && (s.soundEvents?.length || s.correlatedEvents?.length || s.totalDurationMs)) {
                 try {
-                    const r = buildSdrReport(s, { priorSessions: sessions, profile, includeEvents: false });
+                    const priorForUser = sessions.filter(p => String(p.userId?._id || p.userId) === ownerId && p.sessionDate < s.sessionDate);
+                    const r = buildSdrReport(s, { priorSessions: priorForUser, profile, includeEvents: false });
                     sdr = {
                         standard_id: r.standard_id,
                         computed_at: r.generated_at,
@@ -405,6 +491,7 @@ export const getNightSessionsHistory = async (req, res) => {
             }
             return {
                 ...s,
+                userEmail: s.userId?.email || null,
                 sdrSnapshot: sdr
             };
         });
@@ -495,7 +582,17 @@ export const saveSubjectiveEvaluation = async (req, res) => {
     try {
         const userId = req.user.userId;
         const { idOrDate } = req.params;
-        const { restfulness, daytimeSleepiness, energy, perceivedInterruptions, notes } = req.body;
+        const {
+            restfulness,
+            restfulnessScore,
+            perceivedQualityScore,
+            perceivedSleepLatencyMin,
+            rememberedAwakeningsCount,
+            daytimeSleepiness,
+            energy,
+            perceivedInterruptions,
+            notes
+        } = req.body;
 
         let query = {};
         if (/^\d{4}-\d{2}-\d{2}$/.test(idOrDate)) {
@@ -509,11 +606,21 @@ export const saveSubjectiveEvaluation = async (req, res) => {
             query.userId = userId;
         }
 
+        const normRestfulness = Number(restfulness ?? restfulnessScore) || undefined;
+        const normQuality = Number(perceivedQualityScore) || undefined;
+        const normAwakenings = rememberedAwakeningsCount !== undefined
+            ? Number(rememberedAwakeningsCount)
+            : (perceivedInterruptions !== undefined ? Number(perceivedInterruptions) : undefined);
+
         const subjective = {
-            restfulness: Number(restfulness) || undefined,
+            restfulness: normRestfulness,
+            restfulnessScore: normRestfulness,
+            perceivedQualityScore: normQuality,
+            perceivedSleepLatencyMin: perceivedSleepLatencyMin !== undefined ? Number(perceivedSleepLatencyMin) : undefined,
+            rememberedAwakeningsCount: Number.isFinite(normAwakenings) ? normAwakenings : undefined,
             daytimeSleepiness: Number(daytimeSleepiness) || undefined,
             energy: Number(energy) || undefined,
-            perceivedInterruptions: Number(perceivedInterruptions) || undefined,
+            perceivedInterruptions: Number.isFinite(normAwakenings) ? normAwakenings : undefined,
             notes: typeof notes === 'string' ? notes.slice(0, 500) : '',
             submittedAt: new Date()
         };

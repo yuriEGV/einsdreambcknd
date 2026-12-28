@@ -7,6 +7,8 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 
 import apiRoutes from './routes/api.js';
+import NightSession from './models/NightSession.js';
+import AudioSession from './models/AudioSession.js';
 
 // ─── Critical Security: Strict JWT_SECRET Validation ─────────────────────────
 if (!process.env.JWT_SECRET) {
@@ -124,16 +126,17 @@ a.btn.alt{background:#1E2331}li{margin:.4rem 0}
 app.get('/api/app-version', (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.json({
-    version: "2.9.12",
-    versionCode: 26,
+    version: "2.9.13",
+    versionCode: 27,
     apkUrl: '/download/apk',
-    apkFilename: 'einsdream-mobile-v2.9.12.apk',
+    apkFilename: 'einsdream-mobile-v2.9.13.apk',
     minAndroidSdk: 24,
     minAndroidVersion: '7.0',
     webAppUrl: 'https://einsdreamfrntnd.vercel.app',
-    releaseDate: '2026-09-29',
-    architecture: 'EinsDream 3.0 (Continuous Audio + Acoustic Event Timeline + Senior UI)',
+    releaseDate: '2026-12-28',
+    architecture: 'EinsDream 3.0 (Auto-Sync + Continuous Audio + Acoustic Event Timeline + Senior UI)',
     changelog: [
+      'v2.9.13: Sincronización automática bidireccional móvil ↔ plataforma web, preservación de timestamps y reintento automático',
       'v2.9.8: Corrige duplicación de días en selector de noches (deduplicación por sessionDate)',
       'v2.9.8: HORA REGISTRADA muestra hora real del reloj, no offset relativo (+31:09)',
       'v2.9.8: Inicio/Fin de noche usa timestamps reales de los botones presionados',
@@ -164,6 +167,31 @@ app.get('/api/app-version', (req, res) => {
 
 let lastDbError = null;
 
+// Drops the legacy 5-day TTL index (which silently deleted synced data) and, only if
+// DATA_RETENTION_DAYS is set to a positive number, applies that retention instead.
+let retentionChecked = false;
+const ensureRetentionIndexes = async () => {
+  if (retentionChecked) return;
+  retentionChecked = true;
+  const days = Number(process.env.DATA_RETENTION_DAYS || 0);
+  const wanted = days > 0 ? Math.round(days * 86400) : null;
+  for (const Model of [NightSession, AudioSession]) {
+    try {
+      const col = Model.collection;
+      const indexes = await col.indexes();
+      const current = indexes.find((i) => i.name === 'createdAt_1');
+      const currentTtl = current ? current.expireAfterSeconds : undefined;
+      if (current && currentTtl === (wanted ?? undefined)) continue;
+      if (current) await col.dropIndex('createdAt_1');
+      await col.createIndex({ createdAt: 1 }, wanted ? { expireAfterSeconds: wanted } : {});
+      console.log(`[DB]: ${Model.modelName} createdAt index ->`, wanted ? `TTL ${days}d` : 'no TTL (data kept)');
+    } catch (err) {
+      retentionChecked = false; // retry on next connection
+      console.error(`[DB]: retention index migration failed for ${Model.modelName}:`, err.message);
+    }
+  }
+};
+
 // Robust Database Connection Handler for Vercel Serverless
 const connectDB = async () => {
   if (mongoose.connection.readyState >= 1) {
@@ -184,6 +212,7 @@ const connectDB = async () => {
     });
     console.log('[DB]: Connected to MongoDB Atlas successfully');
     lastDbError = null;
+    ensureRetentionIndexes().catch(() => {});
     return true;
   } catch (err) {
     console.error('[DB ERROR]:', err.message);
@@ -198,8 +227,8 @@ app.get('/', async (req, res) => {
   res.json({
     status: 'ONLINE',
     message: 'Einsdream Backend API is running (EinsDream 3.0 Local Audio Architecture)',
-    version: '2.9.12',
-    apkVersion: '2.9.12',
+    version: '2.9.13',
+    apkVersion: '2.9.13',
     apkUrl: '/download/apk',
     dbStatus: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
     dbError: lastDbError,

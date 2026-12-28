@@ -54,6 +54,7 @@ const uploadLocal = multer({ storage: storage });
 router.post('/auth/register', authController.register);
 router.post('/auth/login', authController.login);
 router.post('/auth/google', authController.googleLogin);
+router.post('/auth/refresh', authMiddleware, authController.refreshToken);
 router.post('/auth/consent', authMiddleware, authController.updateConsent);
 
 // ==================== UPLOAD & SESSIONS ENDPOINTS (Einsdream 2.0 & Legacy APK) ====================
@@ -77,6 +78,7 @@ router.get('/sessions/night/:date', authMiddleware, uploadController.getNightSes
 
 // ==================== HEALTH CONNECT & NIGHT ENGINE SESSIONS ====================
 router.post('/night-sessions', authMiddleware, nightSessionController.syncNightSession);
+router.get('/night-sessions/dates', authMiddleware, nightSessionController.getNightSessionDates);
 router.get('/night-sessions/history', authMiddleware, nightSessionController.getNightSessionsHistory);
 router.get('/night-sessions/reports', authMiddleware, nightSessionController.getNightSessionsHistory);
 router.get('/night-sessions/trends', authMiddleware, nightSessionController.getTrendsBenchmark);

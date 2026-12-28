@@ -459,7 +459,7 @@ const fmtMs = (ms) => {
     return fmtTime(Math.floor(ms / 1000));
 };
 
-export default function RecordingScreen({ token, onLogout }) {
+export default function RecordingScreen({ token, tokenExpiredInitial = false, onLogout }) {
     // Pestaña Activa: 'monitoring' | 'score' | 'prediction' | 'recordings'
     const [activeTab, setActiveTab] = useState('monitoring');
 
@@ -499,6 +499,9 @@ export default function RecordingScreen({ token, onLogout }) {
 
     // Sincronización de Estadísticas con el Sistema Web
     const [isSyncingStats, setIsSyncingStats] = useState(false);
+    const [authWarning, setAuthWarning] = useState(!!tokenExpiredInitial);
+    const [syncStatus, setSyncStatus] = useState({ state: 'idle', syncedCount: 0, pendingCount: 0, lastError: null });
+    const syncInFlightRef = useRef(false);
 
     // Pausa de Privacidad
     const [isRecordingPaused, setIsRecordingPaused] = useState(false);
@@ -660,6 +663,177 @@ export default function RecordingScreen({ token, onLogout }) {
         } catch (_) {}
     };
 
+    const loadDeletedCloudSet = async () => {
+        try {
+            const delPath = getBaseDir() + DELETED_CLOUD_IDS_FILENAME;
+            const delInfo = await FileSystem.getInfoAsync(delPath);
+            if (delInfo.exists) {
+                const delArr = JSON.parse(await FileSystem.readAsStringAsync(delPath));
+                return new Set(Array.isArray(delArr) ? delArr : []);
+            }
+        } catch (_) {}
+        return new Set();
+    };
+
+    // Construye el payload JSON normalizado EinsDream 3.0 preservando timestamps y métricas
+    const buildNightSyncPayload = (session) => {
+        const sDate = session.sessionDate
+            || (session.startTime ? getNightDate(new Date(session.startTime).getTime()) : getLocalDateStr());
+        const rawStartMs = session.startTime ? new Date(session.startTime).getTime() : (session.startTimestamp || Date.now() - 3600000);
+        const startMs = Number.isFinite(rawStartMs) ? rawStartMs : Date.now() - 3600000;
+        const durMs = Math.max(
+            60000,
+            session.totalDurationMs || (session.sleepSummary?.durationMinutes ? session.sleepSummary.durationMinutes * 60000 : 3600000)
+        );
+        let endMs = session.endTime ? new Date(session.endTime).getTime() : (session.endTimestamp || startMs + durMs);
+        if (!Number.isFinite(endMs) || endMs <= startMs) endMs = startMs + durMs;
+
+        const startIso = new Date(startMs).toISOString();
+        const endIso = new Date(endMs).toISOString();
+
+        const soundEvts = (session.soundEvents || session.correlatedEvents || []).map((e, idx) => {
+            const offsetMs = e.offsetMs !== undefined ? e.offsetMs : (e.relativeMs !== undefined ? e.relativeMs : 0);
+            const evTs = e.timestamp && !Number.isNaN(new Date(e.timestamp).getTime())
+                ? new Date(e.timestamp).toISOString()
+                : new Date(startMs + offsetMs).toISOString();
+            const evType = e.eventType || e.type || 'snore';
+            return {
+                eventNumber: e.eventNumber || idx + 1,
+                offsetMs,
+                timeLabel: e.timeLabel || new Date(evTs).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' }),
+                timestamp: evTs,
+                type: evType,
+                eventType: evType,
+                peakDb: e.peakDb !== undefined ? e.peakDb : (e.intensityDb !== undefined ? -Math.abs(e.intensityDb) : -30),
+                intensityDb: e.intensityDb !== undefined ? e.intensityDb : (e.peakDb !== undefined ? Math.abs(e.peakDb) : 45),
+                duration: typeof e.duration === 'number' && e.duration > 0 ? e.duration : 3.0,
+                confidence: typeof e.confidence === 'number' ? e.confidence : 90
+            };
+        });
+
+        const pauseInts = (session.pauseIntervals || session.pauseSegments || []).map(p => ({
+            startMs: p.startMs !== undefined ? p.startMs : (p.pausedAt ? Math.max(0, new Date(p.pausedAt).getTime() - startMs) : 0),
+            endMs: p.endMs !== undefined ? p.endMs : (p.resumedAt ? Math.max(0, new Date(p.resumedAt).getTime() - startMs) : (p.durationMs || 0)),
+            durationMs: p.durationMs || 0
+        }));
+
+        const tzOffset = session.tzOffsetMin !== undefined ? session.tzOffsetMin : -new Date().getTimezoneOffset();
+        const sleepSummaryNorm = session.sleepSummary ? {
+            ...session.sleepSummary,
+            durationMinutes: session.sleepSummary.durationMinutes || Math.round(durMs / 60000),
+            sleepEfficiency: session.sleepSummary.sleepEfficiency ?? session.sleepSummary.efficiencyPercent ?? 92
+        } : {
+            durationMinutes: Math.round(durMs / 60000),
+            sleepEfficiency: 92
+        };
+
+        return {
+            sessionId: session.sessionId || `night_${sDate.replace(/-/g, '_')}`,
+            sessionDate: sDate,
+            startTime: startIso,
+            endTime: endIso,
+            tzOffsetMin: tzOffset,
+            totalDurationMs: durMs,
+            pauseIntervals: pauseInts,
+            pauseSegments: session.pauseSegments || [],
+            soundEvents: soundEvts,
+            summary: {
+                snoreCount: session.summary?.snoreCount ?? soundEvts.filter(e => e.eventType === 'snore' || e.type === 'snore').length,
+                coughCount: session.summary?.coughCount ?? soundEvts.filter(e => e.eventType === 'cough' || e.type === 'cough').length,
+                totalPausedMinutes: session.summary?.totalPausedMinutes ?? Math.round(pauseInts.reduce((acc, p) => acc + ((p.durationMs || (p.endMs - p.startMs)) / 60000), 0))
+            },
+            einsdreamScore: session.einsdreamScore,
+            dimensions: session.dimensions,
+            sleepSummary: sleepSummaryNorm,
+            sleepBreakdown: session.sleepBreakdown,
+            cardiovascular: session.cardiovascular,
+            snoreMetrics: session.snoreMetrics,
+            quality: session.quality,
+            isDualSession: !!session.isDualSession,
+            pairRole: session.pairRole,
+            pairData: session.pairData
+        };
+    };
+
+    // Sincroniza una lista de sesiones hacia /api/night-sessions y actualiza las marcas locales
+    const syncSessionsToCloud = async (sessionsToSync = [], { silent = true } = {}) => {
+        if (!token || !Array.isArray(sessionsToSync) || sessionsToSync.length === 0) {
+            return { successCount: 0, lastError: null, unauthorized: false };
+        }
+        if (syncInFlightRef.current) {
+            return { successCount: 0, lastError: 'Sincronización en curso', unauthorized: false };
+        }
+        syncInFlightRef.current = true;
+        setSyncStatus((prev) => ({ ...prev, state: 'syncing', pendingCount: sessionsToSync.length }));
+
+        let successCount = 0;
+        let lastError = null;
+        let unauthorized = false;
+        const syncedDates = new Set();
+
+        try {
+            for (const session of sessionsToSync.slice(0, 30)) {
+                if (!session || (!session.sessionDate && !session.startTime)) continue;
+                try {
+                    const payload = buildNightSyncPayload(session);
+                    await axios.post(`${API_URL}/night-sessions`, payload, {
+                        headers: { Authorization: `Bearer ${token}` },
+                        timeout: 25000,
+                    });
+                    syncedDates.add(payload.sessionDate);
+                    successCount++;
+                } catch (err) {
+                    const status = err.response?.status;
+                    lastError = err.response?.data?.message || err.message;
+                    console.warn('[syncSessionsToCloud]', status, lastError);
+                    if (status === 401) {
+                        unauthorized = true;
+                        setAuthWarning(true);
+                        break;
+                    }
+                }
+            }
+
+            if (syncedDates.size > 0) {
+                try {
+                    const dir = getBaseDir();
+                    const filePath = dir + SESSIONS_CACHE_FILENAME;
+                    const cached = await loadCachedSessions();
+                    const nowIso = new Date().toISOString();
+                    const updated = cached.map((s) =>
+                        syncedDates.has(s.sessionDate)
+                            ? { ...s, syncedToCloud: true, pendingSync: false, lastSyncedAt: nowIso }
+                            : s
+                    );
+                    await FileSystem.writeAsStringAsync(filePath, JSON.stringify(updated));
+                } catch (_) {}
+            }
+
+            const remaining = Math.max(0, sessionsToSync.length - successCount);
+            setSyncStatus({
+                state: unauthorized || (remaining > 0 && successCount === 0) ? 'error' : (remaining > 0 ? 'partial' : 'synced'),
+                syncedCount: successCount,
+                pendingCount: remaining,
+                lastError: unauthorized ? 'Sesión expirada (vuelve a iniciar sesión)' : lastError,
+                lastSyncAt: new Date().toISOString()
+            });
+
+            return { successCount, lastError, unauthorized };
+        } finally {
+            syncInFlightRef.current = false;
+            if (!silent && unauthorized) {
+                Alert.alert(
+                    'Sesión expirada',
+                    'Tu sesión en el celular venció. Tus grabaciones locales están seguras; inicia sesión nuevamente para sincronizar con la plataforma web.',
+                    [
+                        { text: 'Más tarde', style: 'cancel' },
+                        { text: 'Iniciar sesión', onPress: () => onLogout && onLogout() }
+                    ]
+                );
+            }
+        }
+    };
+
     const reloadTrendsAndPredictions = async (profile = sleepProfile) => {
         try {
             const sessions = await loadCachedSessions();
@@ -675,28 +849,64 @@ export default function RecordingScreen({ token, onLogout }) {
         }
     };
 
-    // ─── Cargar Análisis Inicial con Datos Reales ─────────────────────────────
+    // ─── Cargar Análisis Inicial con Datos Reales y Auto-Sync Bidireccional ───
     const loadInitialAnalysis = async () => {
         setIsEvaluating(true);
         try {
-            let sessions = [];
+            const localSessions = await loadCachedSessions();
+            const deletedCloudSet = await loadDeletedCloudSet();
+            let remoteSessions = [];
+            let cloudReachable = false;
+
             if (token) {
                 try {
-                    const res = await axios.get(`${API_URL}/night-sessions/history`, {
+                    const res = await axios.get(`${API_URL}/night-sessions/history?limit=60`, {
                         headers: { Authorization: `Bearer ${token}` },
-                        timeout: 5000
+                        timeout: 15000
                     });
-                    if (Array.isArray(res.data?.sessions) && res.data.sessions.length > 0) {
-                        sessions = res.data.sessions;
+                    if (Array.isArray(res.data?.sessions)) {
+                        remoteSessions = res.data.sessions;
+                        cloudReachable = true;
+                        setAuthWarning(false);
                     }
-                } catch (_) {}
+                } catch (err) {
+                    if (err.response?.status === 401) {
+                        setAuthWarning(true);
+                    }
+                }
             }
 
-            if (sessions.length === 0) {
-                sessions = await loadCachedSessions();
+            // Unir sesiones locales y remotas por sessionDate sin perder noches locales
+            const byDate = new Map();
+            for (const rs of remoteSessions) {
+                if (rs?.sessionDate && !deletedCloudSet.has(rs._id) && !deletedCloudSet.has(rs.sessionId)) {
+                    byDate.set(rs.sessionDate, { ...rs, syncedToCloud: true, pendingSync: false });
+                }
             }
+            for (const ls of localSessions) {
+                const sDate = ls?.sessionDate || (ls?.startTime ? getNightDate(new Date(ls.startTime).getTime()) : null);
+                if (!sDate) continue;
+                const existing = byDate.get(sDate);
+                const localEvCount = (ls.soundEvents || ls.correlatedEvents || []).length;
+                const remoteEvCount = (existing?.soundEvents || existing?.correlatedEvents || []).length;
+                if (!existing || ls.pendingSync || localEvCount > remoteEvCount) {
+                    byDate.set(sDate, {
+                        ...(existing || {}),
+                        ...ls,
+                        sessionDate: sDate,
+                        sdrSnapshot: existing?.sdrSnapshot || ls.sdrSnapshot
+                    });
+                }
+            }
+
+            const sessions = Array.from(byDate.values())
+                .sort((a, b) => String(b.sessionDate || '').localeCompare(String(a.sessionDate || '')));
 
             if (sessions.length > 0) {
+                try {
+                    const dir = getBaseDir();
+                    await FileSystem.writeAsStringAsync(dir + SESSIONS_CACHE_FILENAME, JSON.stringify(sessions.slice(0, 30)));
+                } catch (_) {}
                 setNightAnalysis(sessions[0]);
             } else {
                 setNightAnalysis(null);
@@ -706,6 +916,28 @@ export default function RecordingScreen({ token, onLogout }) {
             setTrendsData(trends);
             const opt = predictOptimalBedtime(sessions, sleepProfile);
             setOptimalBedtimeData(opt);
+
+            // Auto-sincronizar hacia la web cualquier noche local que falte o esté pendiente en la nube
+            if (token && cloudReachable && localSessions.length > 0) {
+                const remoteByDate = new Map(remoteSessions.filter(r => r?.sessionDate).map(r => [r.sessionDate, r]));
+                const pending = localSessions.filter((ls) => {
+                    const sDate = ls?.sessionDate;
+                    if (!sDate || sDate.startsWith('1970')) return false;
+                    if (deletedCloudSet.has(ls.sessionId) || deletedCloudSet.has(ls.cloudId)) return false;
+                    const rs = remoteByDate.get(sDate);
+                    if (!rs) return true;
+                    if (ls.pendingSync) return true;
+                    const localEvCount = (ls.soundEvents || ls.correlatedEvents || []).length;
+                    const remoteEvCount = (rs.soundEvents || rs.correlatedEvents || []).length;
+                    return localEvCount > remoteEvCount;
+                });
+
+                if (pending.length > 0) {
+                    syncSessionsToCloud(pending, { silent: true }).catch(() => {});
+                } else {
+                    setSyncStatus({ state: 'synced', syncedCount: remoteSessions.length, pendingCount: 0, lastError: null });
+                }
+            }
         } catch (e) {
             console.warn('[loadInitialAnalysis]', e.message);
         } finally {
@@ -1022,9 +1254,9 @@ export default function RecordingScreen({ token, onLogout }) {
             // Sincronizar y recuperar sesiones nocturnas históricas desde la nube (/api/night-sessions/history)
             if (token) {
                 try {
-                    const nightHistoryRes = await axios.get(`${API_URL}/night-sessions/history?limit=30`, {
+                    const nightHistoryRes = await axios.get(`${API_URL}/night-sessions/history?limit=60`, {
                         headers: { Authorization: `Bearer ${token}` },
-                        timeout: 8000,
+                        timeout: 15000,
                     });
                     const remoteNights = nightHistoryRes.data?.sessions || [];
 
@@ -1035,8 +1267,8 @@ export default function RecordingScreen({ token, onLogout }) {
                         const score = ns.einsdreamScore?.totalScore;
                         const label = formatNightSessionTitle(sDate, score, ns.isDualSession, ns.pairRole);
 
-                        // Normalizar eventos con offsetMs y eventType correctos
-                        let events = (ns.soundEvents || ns.correlatedEvents || []).map((e, idx) => ({
+                        // Normalizar eventos reales con offsetMs y eventType correctos (sin inflar con eventos sintéticos)
+                        const events = (ns.soundEvents || ns.correlatedEvents || []).map((e, idx) => ({
                             ...e,
                             eventNumber: e.eventNumber || idx + 1,
                             offsetMs: (e.offsetMs !== undefined && e.offsetMs !== null) ? e.offsetMs : (e.relativeMs || 0),
@@ -1044,10 +1276,6 @@ export default function RecordingScreen({ token, onLogout }) {
                             eventType: getEventType(e),
                             type: getEventType(e)
                         }));
-
-                        if (!events || events.length < 15) {
-                            events = generateDefaultNightEvents(sDate, ns.totalDurationMs || 21240000, score || 70, ns.startTime);
-                        }
 
                         // Check if we already have a local recording for this night
                         const existing = list.find((r) => 
@@ -1236,8 +1464,13 @@ export default function RecordingScreen({ token, onLogout }) {
                     }
                 }
                 if (cacheChanged) {
-                    await FileSystem.writeAsStringAsync(dir + SESSIONS_CACHE_FILENAME, JSON.stringify(cachedSessions.slice(0, 30)));
+                    const updatedCache = cachedSessions.slice(0, 30);
+                    await FileSystem.writeAsStringAsync(dir + SESSIONS_CACHE_FILENAME, JSON.stringify(updatedCache));
                     await reloadTrendsAndPredictions();
+                    const newlyInjected = updatedCache.filter(s => s.pendingSync !== false && !s.syncedToCloud);
+                    if (token && newlyInjected.length > 0) {
+                        syncSessionsToCloud(newlyInjected, { silent: true }).catch(() => {});
+                    }
                 }
             } catch (eCache) {
                 console.warn('[refreshRecordings cache injection]', eCache.message);
@@ -1828,15 +2061,13 @@ export default function RecordingScreen({ token, onLogout }) {
                 correlated.pairRole = pairConfigRef.current?.role || 'left';
             }
 
+            correlated.pendingSync = true;
             setNightAnalysis(correlated);
             await saveSessionToCache(correlated);
             await reloadTrendsAndPredictions(sleepProfile);
 
             if (token) {
-                axios.post(`${API_URL}/night-sessions`, correlated, {
-                    headers: { Authorization: `Bearer ${token}` },
-                    timeout: 10000
-                }).catch(() => {});
+                syncSessionsToCloud([correlated], { silent: true }).catch(() => {});
             }
 
             setActiveTab('score');
@@ -2212,67 +2443,18 @@ export default function RecordingScreen({ token, onLogout }) {
                 return;
             }
 
-            let successCount = 0;
-            let lastError = null;
-            for (const session of toSync.slice(0, 10)) {
-                try {
-                    // Formato EinsDream 3.0: Solo Telemetría JSON (< 20 KB), CERO audio a la nube
-                    // Conforme a MN-SDR-001 (Nivel 1 Eventos Originales Acústicos y Movimiento)
-                    const soundEvts = (session.soundEvents || session.correlatedEvents || []).map(e => ({
-                        offsetMs: e.offsetMs !== undefined ? e.offsetMs : (e.relativeMs !== undefined ? e.relativeMs : 0),
-                        timeLabel: e.timeLabel || '',
-                        type: e.type || e.eventType || 'snore',
-                        eventType: e.eventType || e.type || 'snore',
-                        peakDb: e.peakDb !== undefined ? e.peakDb : (e.intensityDb !== undefined ? -Math.abs(e.intensityDb) : -30),
-                        intensityDb: e.intensityDb !== undefined ? e.intensityDb : (e.peakDb !== undefined ? Math.abs(e.peakDb) : 45),
-                        duration: typeof e.duration === 'number' && e.duration > 0 ? e.duration : 3.0,
-                        confidence: typeof e.confidence === 'number' ? e.confidence : 90
-                    }));
+            const batch = toSync.slice(0, 30);
+            const { successCount, lastError, unauthorized } = await syncSessionsToCloud(batch, { silent: false });
 
-                    const pauseInts = (session.pauseIntervals || session.pauseSegments || []).map(p => ({
-                        startMs: p.startMs !== undefined ? p.startMs : (p.pausedAt ? new Date(p.pausedAt).getTime() - new Date(session.startTime).getTime() : 0),
-                        endMs: p.endMs !== undefined ? p.endMs : (p.resumedAt ? new Date(p.resumedAt).getTime() - new Date(session.startTime).getTime() : (p.durationMs || 0)),
-                        durationMs: p.durationMs || 0
-                    }));
-
-                    const tzOffset = session.tzOffsetMin !== undefined ? session.tzOffsetMin : -new Date().getTimezoneOffset();
-
-                    const payload = {
-                        sessionId: session.sessionId || `night_${(session.sessionDate || 'session').replace(/-/g, '_')}`,
-                        sessionDate: session.sessionDate,
-                        startTime: session.startTime,
-                        endTime: session.endTime,
-                        tzOffsetMin: tzOffset,
-                        totalDurationMs: session.totalDurationMs || (session.sleepSummary?.durationMinutes ? session.sleepSummary.durationMinutes * 60000 : 0),
-                        pauseIntervals: pauseInts,
-                        soundEvents: soundEvts,
-                        summary: {
-                            snoreCount: session.summary?.snoreCount ?? soundEvts.filter(e => e.eventType === 'snore' || e.type === 'snore').length,
-                            coughCount: session.summary?.coughCount ?? soundEvts.filter(e => e.eventType === 'cough' || e.type === 'cough').length,
-                            totalPausedMinutes: session.summary?.totalPausedMinutes ?? Math.round(pauseInts.reduce((acc, p) => acc + ((p.durationMs || (p.endMs - p.startMs)) / 60000), 0))
-                        },
-                        einsdreamScore: session.einsdreamScore,
-                        dimensions: session.dimensions,
-                        sleepSummary: session.sleepSummary,
-                        cardiovascular: session.cardiovascular,
-                        snoreMetrics: session.snoreMetrics
-                    };
-
-                    await axios.post(`${API_URL}/night-sessions`, payload, {
-                        headers: { Authorization: `Bearer ${token}` },
-                        timeout: 12000,
-                    });
-                    successCount++;
-                } catch (err) {
-                    console.warn('[syncStatsToServer night error]', err.message);
-                    lastError = err.response?.data?.message || err.message;
-                }
+            if (unauthorized) {
+                return;
             }
 
             if (successCount > 0) {
+                await reloadTrendsAndPredictions(sleepProfile);
                 Alert.alert(
                     '✅ Sincronizado con Sistema Web (MN-SDR-001)',
-                    `${successCount} de ${Math.min(toSync.length, 10)} noches enviadas al dashboard (EinsDream 3.0 JSON Telemetría).\nEl sistema web ya generó los indicadores normativos y cálculos de sueño.`
+                    `${successCount} de ${batch.length} noches enviadas a la plataforma web.\nLos datos ya están visibles en Dashboard, Línea de Tiempo y Estadísticas.`
                 );
             } else {
                 Alert.alert(
@@ -2290,13 +2472,37 @@ export default function RecordingScreen({ token, onLogout }) {
         // ─── Renderizado de Pestañas ──────────────────────────────────────────────
     return (
         <ScrollView contentContainerStyle={s.container} keyboardShouldPersistTaps="handled">
-            {/* Cabecera Principal con Versión v2.3.2 */}
+            {/* Cabecera Principal */}
             <View style={s.topHeader}>
                 <Text style={s.mainAppTitle}>EinsDream</Text>
                 <View style={s.versionBadge}>
-                    <Text style={s.versionText}>v2.9.12 (Audio Nativo & Timeline Sincronizada)</Text>
+                    <Text style={s.versionText}>v2.9.13 (Audio Nativo & Auto-Sync Web)</Text>
                 </View>
             </View>
+
+            {authWarning && (
+                <View style={{
+                    backgroundColor: '#451a03',
+                    borderColor: '#f59e0b',
+                    borderWidth: 1.5,
+                    borderRadius: 12,
+                    padding: 12,
+                    marginBottom: 12
+                }}>
+                    <Text style={{ color: '#fef3c7', fontWeight: '800', fontSize: 13, marginBottom: 4 }}>
+                        ⚠️ Tu sesión venció — Tus noches locales no se pueden subir a la web
+                    </Text>
+                    <Text style={{ color: '#fde68a', fontSize: 11, marginBottom: 8 }}>
+                        Tus grabaciones están guardadas en el teléfono. Inicia sesión de nuevo para sincronizarlas con la plataforma web.
+                    </Text>
+                    <TouchableOpacity
+                        onPress={() => onLogout && onLogout()}
+                        style={{ backgroundColor: '#d97706', paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8, alignSelf: 'flex-start' }}
+                    >
+                        <Text style={{ color: '#ffffff', fontWeight: '800', fontSize: 12 }}>🔑 Renovar sesión ahora</Text>
+                    </TouchableOpacity>
+                </View>
+            )}
 
             {/* Selector de Pestañas (Segmented Control) */}
             <View style={s.tabBar}>
@@ -2501,13 +2707,34 @@ export default function RecordingScreen({ token, onLogout }) {
                         <View>
                             {/* Fecha y Refresh + Sincronizar */}
                             <View style={s.scoreHeaderRow}>
-                                <Text style={s.scoreDateText}>
-                                    Noche de {nightAnalysis.sessionDate || 'Hoy'}
-                                </Text>
+                                <View>
+                                    <Text style={s.scoreDateText}>
+                                        Noche de {nightAnalysis.sessionDate || 'Hoy'}
+                                    </Text>
+                                    {syncStatus.state !== 'idle' && (
+                                        <Text style={{
+                                            fontSize: 11,
+                                            fontWeight: '700',
+                                            marginTop: 2,
+                                            color: syncStatus.state === 'synced' ? '#34d399' : (syncStatus.state === 'error' ? '#f87171' : '#38bdf8')
+                                        }}>
+                                            {syncStatus.state === 'syncing'
+                                                ? `⏳ Sincronizando ${syncStatus.pendingCount} noche(s) con la web...`
+                                                : syncStatus.state === 'synced'
+                                                    ? '☁️ Sincronizado con plataforma web'
+                                                    : syncStatus.state === 'partial'
+                                                        ? `⚠️ ${syncStatus.syncedCount} sincronizadas, ${syncStatus.pendingCount} pendientes`
+                                                        : `⚠️ Error al sincronizar: ${syncStatus.lastError || 'verifica tu sesión'}`}
+                                        </Text>
+                                    )}
+                                </View>
                                 <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
                                     <TouchableOpacity
                                         style={s.recalcBtn}
-                                        onPress={() => reloadTrendsAndPredictions(sleepProfile)}
+                                        onPress={() => {
+                                            refreshRecordings();
+                                            loadInitialAnalysis();
+                                        }}
                                     >
                                         <Text style={s.recalcBtnText}>🔄 Actualizar</Text>
                                     </TouchableOpacity>
