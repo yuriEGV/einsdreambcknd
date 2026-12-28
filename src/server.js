@@ -15,6 +15,8 @@ if (!process.env.JWT_SECRET) {
 }
 
 const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 5000;
 
 const __filename = fileURLToPath(import.meta.url);
@@ -66,88 +68,56 @@ app.use(cors({
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
-const getApkFileToServe = () => {
-  const candidates = [
-    path.join(__dirname, '../public/einsdream-mobile-v2.9.12.apk'),
-    path.join(__dirname, '../public/einsdream-mobile-v2.9.8.apk'),
-    path.join(__dirname, '../public/einsdream-mobile-v2.9.7.apk'),
-    path.join(__dirname, '../public/einsdream-mobile-v2.9.6.apk'),
-    path.join(__dirname, '../public/einsdream-mobile-v2.9.5.apk'),
-    path.join(__dirname, '../public/einsdream-mobile-v2.9.4.apk'),
-    path.join(__dirname, '../public/einsdream-mobile-v2.9.3.apk'),
-    path.join(__dirname, '../public/einsdream-mobile-v2.9.2.apk'),
-    path.join(__dirname, '../public/einsdream-mobile-v2.9.1.apk'),
-    path.join(__dirname, '../public/einsdream-mobile-v2.9.0.apk'),
-    path.join(__dirname, '../public/einsdream-mobile-v2.8.0.apk'),
-    path.join(__dirname, '../public/einsdream-mobile.apk')
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return candidates[candidates.length - 1];
+// ─── APK distribution ────────────────────────────────────────────────────────
+// The APK is published by CI (.github/workflows/build-apk.yml) as a GitHub Release asset.
+// Serving it from the GitHub CDN (instead of streaming ~65 MB through a serverless function)
+// gives resumable downloads, no function time limits and no truncated/corrupt files on slow
+// mobile networks, which is what shows up on phones as "el paquete no es válido".
+const APK_RELEASE_URL = process.env.APK_RELEASE_URL ||
+  'https://github.com/yuriEGV/einsdreambcknd/releases/download/apk-latest/einsdream-mobile.apk';
+
+const noStore = (res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
 };
 
-// Specific handler for versioned APK downloads (serves the latest APK for all version queries)
-app.get([
-  '/public/einsdream-mobile-v2.9.12.apk',
-  '/public/einsdream-mobile-v2.9.8.apk',
-  '/public/einsdream-mobile-v2.9.7.apk',
-  '/public/einsdream-mobile-v2.9.6.apk',
-  '/public/einsdream-mobile-v2.9.5.apk',
-  '/public/einsdream-mobile-v2.9.4.apk',
-  '/public/einsdream-mobile-v2.9.3.apk',
-  '/public/einsdream-mobile-v2.9.2.apk',
-  '/public/einsdream-mobile-v2.9.1.apk',
-  '/public/einsdream-mobile-v2.9.0.apk',
-  '/public/einsdream-mobile-v2.8.0.apk',
-  '/public/einsdream-mobile-v2.7.0.apk',
-  '/public/einsdream-mobile-v2.6.0.apk',
-  '/public/einsdream-mobile-v2.5.0.apk',
-  '/public/einsdream-mobile-v2.4.0.apk',
-  '/public/einsdream-mobile-v2.3.2.apk',
-  '/public/einsdream-mobile-v2.3.1.apk',
-  '/public/einsdream-mobile-v2.3.0.apk',
-  '/public/einsdream-mobile-v2.2.0.apk',
-  '/public/einsdream-mobile-v2.1.1.apk',
-  '/public/einsdream-mobile-v2.1.0.apk',
-  '/public/einsdream-mobile.apk'
-], (req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
-  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-  const fileToServe = getApkFileToServe();
-  res.download(fileToServe, 'einsdream-mobile-v2.9.12.apk');
+// Every historical / versioned APK URL resolves to the latest build.
+app.get(['/download/apk', '/download/apk/:version', /^\/public\/einsdream-mobile.*\.apk$/], (req, res) => {
+  noStore(res);
+  res.redirect(302, APK_RELEASE_URL);
 });
 
-// Wildcard regex handler: any /public/einsdream-mobile*.apk request is served reliably
-app.get(/^\/public\/einsdream-mobile.*\.apk$/, (req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
-  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-  const fileToServe = getApkFileToServe();
-  res.download(fileToServe, 'einsdream-mobile-v2.9.12.apk');
-});
+// Serve static files (audio assets, etc.) from the public directory
+app.use('/public', express.static(path.join(__dirname, '../public'), { maxAge: '7d', index: false }));
 
-// Serve static files from the public directory
-app.use('/public', express.static(path.join(__dirname, '../public')));
-
-// Direct APK download endpoint with cache-busting and explicit versioned filename
-app.get(['/download/apk', '/download/apk/:version'], (req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
-  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-  const fileToServe = getApkFileToServe();
-  const targetFilename = req.params.version
-    ? `einsdream-mobile-v${req.params.version}.apk`
-    : 'einsdream-mobile-v2.9.12.apk';
-  res.download(fileToServe, targetFilename, (err) => {
-    if (err && !res.headersSent) {
-      res.redirect('/public/einsdream-mobile-v2.9.8.apk');
-    }
-  });
+// Human-friendly download + troubleshooting page (Android APK, iPhone/Mac web app)
+app.get('/download', (req, res) => {
+  noStore(res);
+  res.type('html').send(`<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0F1218"><title>Descargar Einsdream</title>
+<style>
+body{margin:0;padding:24px;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0F1218;color:#e8eaf0}
+main{max-width:560px;margin:0 auto}h1{font-size:1.6rem}h2{font-size:1.1rem;margin-top:1rem}
+a.btn{display:block;text-align:center;padding:16px;border-radius:12px;background:#6366F1;color:#fff;font-weight:600;text-decoration:none;margin:12px 0}
+a.btn.alt{background:#1E2331}li{margin:.4rem 0}
+.card{background:#161A23;border-radius:12px;padding:4px 16px 12px;margin-top:16px}
+</style></head><body><main>
+<h1>Einsdream</h1>
+<div class="card"><h2>Android (7.0 o superior)</h2>
+<a class="btn" href="/download/apk">Descargar APK</a>
+<ol><li>Descarga el archivo con WiFi estable y espera a que termine (~65&nbsp;MB).</li>
+<li>Ábrelo. Si Android lo pide, permite <b>“Instalar apps desconocidas”</b> para tu navegador o gestor de archivos.</li>
+<li>Si aparece <b>“el paquete no es válido”</b>: borra el APK descargado, <b>desinstala Einsdream</b> si ya la tenías, vuelve a descargar y reinstala. Verifica que tu Android sea 7.0 o superior (Ajustes → Acerca del teléfono).</li>
+<li>Si Play Protect lo advierte, elige <b>“Instalar de todos modos”</b>.</li></ol></div>
+<div class="card"><h2>iPhone, iPad y Mac</h2>
+<a class="btn alt" href="https://einsdreamfrntnd.vercel.app">Abrir Einsdream Web</a>
+<ol><li>Abre el enlace en <b>Safari</b>.</li>
+<li>iPhone/iPad: Compartir → <b>Añadir a pantalla de inicio</b>. Mac: Archivo → <b>Añadir al Dock</b>.</li></ol>
+<p>iOS no permite instalar archivos APK; la versión web funciona igual desde el navegador.</p></div>
+</main></body></html>`);
 });
 
 // App version info endpoint — used by the admin panel and mobile app to show current APK version
@@ -158,6 +128,9 @@ app.get('/api/app-version', (req, res) => {
     versionCode: 26,
     apkUrl: '/download/apk',
     apkFilename: 'einsdream-mobile-v2.9.12.apk',
+    minAndroidSdk: 24,
+    minAndroidVersion: '7.0',
+    webAppUrl: 'https://einsdreamfrntnd.vercel.app',
     releaseDate: '2026-09-29',
     architecture: 'EinsDream 3.0 (Continuous Audio + Acoustic Event Timeline + Senior UI)',
     changelog: [
@@ -225,8 +198,8 @@ app.get('/', async (req, res) => {
   res.json({
     status: 'ONLINE',
     message: 'Einsdream Backend API is running (EinsDream 3.0 Local Audio Architecture)',
-    version: '2.8.0',
-    apkVersion: '2.8.0',
+    version: '2.9.12',
+    apkVersion: '2.9.12',
     apkUrl: '/download/apk',
     dbStatus: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
     dbError: lastDbError,
