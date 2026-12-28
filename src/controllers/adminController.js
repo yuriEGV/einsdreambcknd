@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import User from '../models/User.js';
 import LoginLog from '../models/LoginLog.js';
 import AudioSession from '../models/AudioSession.js';
@@ -27,14 +28,13 @@ export const getLoginLogs = async (req, res) => {
 
 export const getAudioSessions = async (req, res) => {
     try {
-        const { eventType, userId, limit = 200 } = req.query;
-        const filter = {};
+        const { eventType, limit = 200 } = req.query;
+        // Strict per-user privacy: never leak another user's audio sessions
+        const filter = { userId: req.user.userId };
         if (eventType && eventType !== 'all') filter.eventType = eventType;
-        if (userId) filter.userId = userId;
 
         const sessions = await AudioSession.find(filter)
             .select('-audioBase64')
-            .populate('userId', 'email phone')
             .sort({ detectedAt: -1, createdAt: -1 })
             .limit(Number(limit))
             .lean();
@@ -46,19 +46,22 @@ export const getAudioSessions = async (req, res) => {
 
 export const getAdminStats = async (req, res) => {
     try {
+        const userId = req.user.userId;
+        const ownerFilter = { userId };
+
         const [totalUsers, totalSessions, totalNightSessions, totalLogs, typeAggregation, nightDocs] = await Promise.all([
             User.countDocuments(),
-            AudioSession.countDocuments(),
-            NightSession.countDocuments(),
+            AudioSession.countDocuments(ownerFilter),
+            NightSession.countDocuments(ownerFilter),
             LoginLog.countDocuments(),
             AudioSession.aggregate([
+                { $match: { userId: new mongoose.Types.ObjectId(userId) } },
                 { $group: { _id: '$eventType', count: { $sum: 1 }, totalDuration: { $sum: '$duration' } } }
             ]),
-            NightSession.find()
+            NightSession.find(ownerFilter)
                 .sort({ sessionDate: -1, updatedAt: -1 })
                 .limit(50)
-                .populate('userId', 'email role')
-                .select('sessionDate userId totalDurationMs sleepSummary.durationMinutes einsdreamScore.totalScore soundEvents.eventType soundEvents.type nightSummary summary sdrSnapshot.pattern updatedAt syncedFromMobile')
+                .select('sessionDate totalDurationMs sleepSummary.durationMinutes einsdreamScore.totalScore soundEvents.eventType soundEvents.type nightSummary summary sdrSnapshot.pattern updatedAt syncedFromMobile')
                 .lean()
         ]);
 
@@ -81,8 +84,6 @@ export const getAdminStats = async (req, res) => {
         const recentNights = nightDocs.slice(0, 10).map((ns) => ({
             _id: ns._id,
             sessionDate: ns.sessionDate,
-            userEmail: ns.userId?.email || null,
-            userId: ns.userId?._id || ns.userId,
             durationMinutes: ns.sleepSummary?.durationMinutes || Math.round((ns.totalDurationMs || 0) / 60000),
             eventsCount: ns.soundEvents?.length ?? ns.nightSummary?.totalAudioEvents ?? 0,
             score: ns.einsdreamScore?.totalScore ?? null,
@@ -108,7 +109,7 @@ export const getAdminStats = async (req, res) => {
 export const deleteAudioSession = async (req, res) => {
     try {
         const { id } = req.params;
-        const deleted = await AudioSession.findByIdAndDelete(id);
+        const deleted = await AudioSession.findOneAndDelete({ _id: id, userId: req.user.userId });
         if (!deleted) {
             return res.status(404).json({ message: 'Session not found' });
         }

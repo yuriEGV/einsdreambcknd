@@ -71,10 +71,11 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
 // ─── APK distribution ────────────────────────────────────────────────────────
-// The APK is published by CI (.github/workflows/build-apk.yml) as a GitHub Release asset.
-// Serving it from the GitHub CDN (instead of streaming ~65 MB through a serverless function)
-// gives resumable downloads, no function time limits and no truncated/corrupt files on slow
-// mobile networks, which is what shows up on phones as "el paquete no es válido".
+// On Vercel, /download/apk and /public/einsdream-mobile*.apk are served directly from
+// Vercel's static Edge CDN (see vercel.json) so mobile browsers get instant, resumable
+// background downloads with zero third-party redirects. This Express handler handles
+// local dev and falls back to the GitHub Release asset if the local APK is absent.
+const LOCAL_APK_PATH = path.join(__dirname, '../public/einsdream-mobile.apk');
 const APK_RELEASE_URL = process.env.APK_RELEASE_URL ||
   'https://github.com/yuriEGV/einsdreambcknd/releases/download/apk-latest/einsdream-mobile.apk';
 
@@ -84,9 +85,16 @@ const noStore = (res) => {
   res.setHeader('Expires', '0');
 };
 
-// Every historical / versioned APK URL resolves to the latest build.
+// Every historical / versioned APK URL resolves to the latest build directly.
 app.get(['/download/apk', '/download/apk/:version', /^\/public\/einsdream-mobile.*\.apk$/], (req, res) => {
   noStore(res);
+  if (fs.existsSync(LOCAL_APK_PATH)) {
+    const targetName = req.params?.version
+      ? `einsdream-mobile-v${req.params.version}.apk`
+      : 'einsdream-mobile-v2.9.13.apk';
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    return res.download(LOCAL_APK_PATH, targetName);
+  }
   res.redirect(302, APK_RELEASE_URL);
 });
 
@@ -109,7 +117,7 @@ a.btn.alt{background:#1E2331}li{margin:.4rem 0}
 </style></head><body><main>
 <h1>Einsdream</h1>
 <div class="card"><h2>Android (7.0 o superior)</h2>
-<a class="btn" href="/download/apk">Descargar APK</a>
+<a class="btn" href="/download/apk" download="einsdream-mobile-v2.9.13.apk">Descargar APK</a>
 <ol><li>Descarga el archivo con WiFi estable y espera a que termine (~65&nbsp;MB).</li>
 <li>Ábrelo. Si Android lo pide, permite <b>“Instalar apps desconocidas”</b> para tu navegador o gestor de archivos.</li>
 <li>Si aparece <b>“el paquete no es válido”</b>: borra el APK descargado, <b>desinstala Einsdream</b> si ya la tenías, vuelve a descargar y reinstala. Verifica que tu Android sea 7.0 o superior (Ajustes → Acerca del teléfono).</li>

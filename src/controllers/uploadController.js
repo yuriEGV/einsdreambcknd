@@ -274,7 +274,7 @@ export const getAudioById = async (req, res) => {
         if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
             return res.status(404).json({ message: 'Session not found', isLocalTelemetry: true });
         }
-        const session = await AudioSession.findById(req.params.id).select('+audioBase64');
+        const session = await AudioSession.findOne({ _id: req.params.id, userId: req.user.userId }).select('+audioBase64');
         if (!session) {
             return res.status(404).json({ message: 'Session not found', isLocalTelemetry: true });
         }
@@ -339,7 +339,7 @@ export const getAudioById = async (req, res) => {
 export const streamAudioSession = async (req, res) => {
     try {
         const { id } = req.params;
-        const session = await AudioSession.findById(id).select('+audioBase64');
+        const session = await AudioSession.findOne({ _id: id, userId: req.user.userId }).select('+audioBase64');
         if (!session) {
             return res.status(404).json({ message: 'Session not found' });
         }
@@ -421,12 +421,7 @@ export const streamAudioSession = async (req, res) => {
 export const getMySessions = async (req, res) => {
     try {
         const { eventType, sessionGroup, date, limit = 100, page = 1 } = req.query;
-        const filter = {};
-
-        // If not admin, restrict to user; if admin, allow querying all or me
-        if (req.user.role !== 'admin') {
-            filter.userId = req.user.userId;
-        }
+        const filter = { userId: req.user.userId };
 
         if (eventType && eventType !== 'all') {
             filter.eventType = eventType;
@@ -482,15 +477,12 @@ export const getNightSession = async (req, res) => {
         const endDate = new Date(baseDate.getTime() + 36 * 60 * 60 * 1000);
 
         const filter = {
+            userId: req.user.userId,
             $or: [
                 { detectedAt: { $gte: startDate, $lte: endDate } },
                 { createdAt: { $gte: startDate, $lte: endDate } }
             ]
         };
-
-        if (req.user.role !== 'admin') {
-            filter.userId = req.user.userId;
-        }
 
         const events = await AudioSession.find(filter)
             .sort({ detectedAt: 1, createdAt: 1 })
@@ -517,10 +509,7 @@ export const getNightSession = async (req, res) => {
 
         let nightSessionMeta = null;
         if (events.length === 0) {
-            const nsQuery = { sessionDate: targetDateStr };
-            if (req.user.role !== 'admin') {
-                nsQuery.userId = req.user.userId;
-            }
+            const nsQuery = { sessionDate: targetDateStr, userId: req.user.userId };
             const ns = await NightSession.findOne(nsQuery).sort({ updatedAt: -1 }).lean();
             if (ns) {
                 const nsEvents = (ns.correlatedEvents && ns.correlatedEvents.length) ? ns.correlatedEvents : (ns.soundEvents || []);
@@ -578,12 +567,7 @@ export const getNightSession = async (req, res) => {
  */
 export const getSessionStats = async (req, res) => {
     try {
-        const filter = {};
-        if (req.user.role !== 'admin') {
-            filter.userId = req.user.userId;
-        } else if (req.query.userId) {
-            filter.userId = req.query.userId;
-        }
+        const filter = { userId: req.user.userId };
 
         const [allSessions, nightSessions] = await Promise.all([
             AudioSession.find(filter).sort({ detectedAt: -1, createdAt: -1 }).lean(),
@@ -702,8 +686,8 @@ export const addSessionComment = async (req, res) => {
             return res.status(400).json({ message: 'Comment text is required' });
         }
 
-        const updated = await AudioSession.findByIdAndUpdate(
-            id,
+        const updated = await AudioSession.findOneAndUpdate(
+            { _id: id, userId: req.user.userId },
             {
                 $push: {
                     comments: {
@@ -738,10 +722,7 @@ export const getDiagnosticsStatus = async (req, res) => {
         const todayStart = new Date();
         todayStart.setHours(0, 0, 0, 0);
 
-        const filter = {};
-        if (req.user.role !== 'admin') {
-            filter.userId = req.user.userId;
-        }
+        const filter = { userId: req.user.userId };
 
         const [todayEventsCount, latestEvent, totalNightSessions, latestNight] = await Promise.all([
             AudioSession.countDocuments({ ...filter, detectedAt: { $gte: todayStart } }),
@@ -749,8 +730,7 @@ export const getDiagnosticsStatus = async (req, res) => {
             NightSession.countDocuments(filter),
             NightSession.findOne(filter)
                 .sort({ updatedAt: -1, sessionDate: -1 })
-                .populate('userId', 'email')
-                .select('sessionDate userId startTime endTime totalDurationMs sleepSummary.durationMinutes soundEvents einsdreamScore.totalScore updatedAt syncedFromMobile')
+                .select('sessionDate startTime endTime totalDurationMs sleepSummary.durationMinutes soundEvents einsdreamScore.totalScore updatedAt syncedFromMobile')
                 .lean()
         ]);
 
@@ -788,7 +768,6 @@ export const getDiagnosticsStatus = async (req, res) => {
                 totalNightSessions,
                 latestNightSession: latestNight ? {
                     sessionDate: latestNight.sessionDate,
-                    userEmail: latestNight.userId?.email || null,
                     eventsCount: latestNightEvents.length,
                     durationMinutes: latestNight.sleepSummary?.durationMinutes || Math.round((latestNight.totalDurationMs || 0) / 60000),
                     score: latestNight.einsdreamScore?.totalScore ?? null,
@@ -812,10 +791,7 @@ export const deleteSession = async (req, res) => {
         if (!mongoose.Types.ObjectId.isValid(id)) {
             return res.status(404).json({ message: 'Session not found' });
         }
-        const query = { _id: id };
-        if (req.user.role !== 'admin') {
-            query.userId = req.user.userId;
-        }
+        const query = { _id: id, userId: req.user.userId };
         const deleted = await AudioSession.findOneAndDelete(query);
         if (!deleted) {
             return res.status(404).json({ message: 'Session not found' });

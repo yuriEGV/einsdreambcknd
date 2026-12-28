@@ -5,6 +5,5 @@ scripts
 *.log
 node_modules
 public/assets
-public/*.apk
 public/*.idsig
 scripts/base

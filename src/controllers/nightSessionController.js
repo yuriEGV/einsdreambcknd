@@ -331,31 +331,12 @@ export const getNightSessionByDate = async (req, res) => {
         const userId = req.user.userId;
         const { date } = req.params;
 
-        let query = { sessionDate: date };
-        let session = null;
         const populateFields = 'storageKey audioUrl duration eventType intensityDb timestamp';
-        if (req.user.role !== 'admin') {
-            query.userId = userId;
-        } else if (req.query.userId) {
-            query.userId = req.query.userId;
-        } else {
-            // Admin without explicit user: prefer the admin's own night, otherwise the most
-            // recently synced night of any user (avoids a random match between several accounts).
-            session = await NightSession.findOne({ ...query, userId })
-                .populate('audioEvents', populateFields)
-                .lean();
-        }
-
-        if (!session) {
-            session = await NightSession.findOne(query)
-                .sort({ updatedAt: -1 })
-                .populate('audioEvents', populateFields)
-                .populate('userId', 'email role')
-                .lean();
-        } else if (session.userId && typeof session.userId !== 'object') {
-            const owner = await User.findById(session.userId).select('email role').lean();
-            if (owner) session.userId = owner;
-        }
+        // Strict per-user privacy: never expose another user's sleep session, even for admin accounts
+        const session = await NightSession.findOne({ userId, sessionDate: date })
+            .sort({ updatedAt: -1 })
+            .populate('audioEvents', populateFields)
+            .lean();
 
         if (!session) {
             return res.status(404).json({
@@ -366,9 +347,8 @@ export const getNightSessionByDate = async (req, res) => {
         // MN-SDR-001: calcula informe completo para esta noche
         let sdrReport = null;
         try {
-            const ownerId = session.userId?._id || session.userId;
-            const profile = await SleepProfile.findOne({ userId: ownerId }).lean() || {};
-            const prior = await NightSession.find({ userId: ownerId, sessionDate: { $lt: date } })
+            const profile = await SleepProfile.findOne({ userId }).lean() || {};
+            const prior = await NightSession.find({ userId, sessionDate: { $lt: date } })
                 .sort({ sessionDate: -1 })
                 .limit(DEFAULT_CONFIG.refMaxNights + 5)
                 .select(REPORT_FIELDS)
@@ -397,29 +377,21 @@ export const getNightSessionByDate = async (req, res) => {
 };
 
 /**
- * Lightweight list of synced night dates available to the logged user (web date selector & sync verification).
+ * Lightweight list of synced night dates available ONLY to the logged user.
  */
 export const getNightSessionDates = async (req, res) => {
     try {
         const limit = Math.min(parseInt(req.query.limit) || 90, 365);
-        const query = {};
-        if (req.user.role !== 'admin') {
-            query.userId = req.user.userId;
-        } else if (req.query.userId) {
-            query.userId = req.query.userId;
-        }
+        const userId = req.user.userId;
 
-        const rows = await NightSession.find(query)
+        const rows = await NightSession.find({ userId })
             .sort({ sessionDate: -1, updatedAt: -1 })
             .limit(limit)
-            .populate('userId', 'email role')
-            .select('sessionDate userId totalDurationMs sleepSummary.durationMinutes einsdreamScore.totalScore summary nightSummary.totalAudioEvents sdrSnapshot.pattern updatedAt syncedFromMobile')
+            .select('sessionDate totalDurationMs sleepSummary.durationMinutes einsdreamScore.totalScore summary nightSummary.totalAudioEvents sdrSnapshot.pattern updatedAt syncedFromMobile')
             .lean();
 
         const nights = rows.map((r) => ({
             sessionDate: r.sessionDate,
-            userId: r.userId?._id || r.userId,
-            userEmail: r.userId?.email || null,
             eventsCount: r.nightSummary?.totalAudioEvents ?? ((r.summary?.snoreCount || 0) + (r.summary?.coughCount || 0)),
             durationMinutes: r.sleepSummary?.durationMinutes || Math.round((r.totalDurationMs || 0) / 60000),
             score: r.einsdreamScore?.totalScore ?? null,
@@ -441,40 +413,26 @@ export const getNightSessionDates = async (req, res) => {
 };
 
 /**
- * Get Night Sessions History (recent nights for trends)
+ * Get Night Sessions History (strictly scoped to the authenticated user)
  */
 export const getNightSessionsHistory = async (req, res) => {
     try {
         const userId = req.user.userId;
         const limit = Math.min(parseInt(req.query.limit) || 30, 120);
 
-        let query = {};
-        if (req.query.userId && req.user.role === 'admin') {
-            query.userId = req.query.userId;
-        } else if (req.user.role !== 'admin') {
-            query.userId = userId;
-        }
-
-        const sessions = await NightSession.find(query)
+        const sessions = await NightSession.find({ userId })
             .sort({ sessionDate: -1, updatedAt: -1 })
             .limit(limit)
-            .populate('userId', 'email role')
-            .select('userId sessionId totalDurationMs sessionDate startTime endTime status healthSource sleepSummary sleepBreakdown nightSummary einsdreamScore dimensions snoreMetrics cardiovascular pauseSegments pauseIntervals soundEvents summary quality isDualSession pairRole pairData syncedFromMobile correlatedEvents tzOffsetMin subjective sdrSnapshot createdAt updatedAt')
+            .select('sessionId totalDurationMs sessionDate startTime endTime status healthSource sleepSummary sleepBreakdown nightSummary einsdreamScore dimensions snoreMetrics cardiovascular pauseSegments pauseIntervals soundEvents summary quality isDualSession pairRole pairData syncedFromMobile correlatedEvents tzOffsetMin subjective sdrSnapshot createdAt updatedAt')
             .lean();
 
-        const ownerIds = [...new Set(sessions.map(s => String(s.userId?._id || s.userId)).filter(Boolean))];
-        const profiles = ownerIds.length > 0
-            ? await SleepProfile.find({ userId: { $in: ownerIds } }).lean()
-            : [];
-        const profileMap = new Map(profiles.map(p => [String(p.userId), p]));
+        const profile = await SleepProfile.findOne({ userId }).lean() || {};
 
         const enriched = sessions.map(s => {
-            const ownerId = String(s.userId?._id || s.userId);
-            const profile = profileMap.get(ownerId) || {};
             let sdr = s.sdrSnapshot;
             if (!sdr && (s.soundEvents?.length || s.correlatedEvents?.length || s.totalDurationMs)) {
                 try {
-                    const priorForUser = sessions.filter(p => String(p.userId?._id || p.userId) === ownerId && p.sessionDate < s.sessionDate);
+                    const priorForUser = sessions.filter(p => p.sessionDate < s.sessionDate);
                     const r = buildSdrReport(s, { priorSessions: priorForUser, profile, includeEvents: false });
                     sdr = {
                         standard_id: r.standard_id,
@@ -491,7 +449,6 @@ export const getNightSessionsHistory = async (req, res) => {
             }
             return {
                 ...s,
-                userEmail: s.userId?.email || null,
                 sdrSnapshot: sdr
             };
         });
@@ -511,24 +468,20 @@ export const getNightSessionsHistory = async (req, res) => {
 };
 
 /**
- * Get Full MN-SDR-001 Report by session ID or date
+ * Get Full MN-SDR-001 Report by session ID or date (strictly scoped to owner)
  */
 export const getSdrReport = async (req, res) => {
     try {
         const userId = req.user.userId;
         const { idOrDate } = req.params;
 
-        let query = {};
+        const query = { userId };
         if (/^\d{4}-\d{2}-\d{2}$/.test(idOrDate)) {
             query.sessionDate = idOrDate;
         } else if (mongoose.Types.ObjectId.isValid(idOrDate)) {
             query._id = idOrDate;
         } else {
             query.sessionId = idOrDate;
-        }
-
-        if (req.user.role !== 'admin') {
-            query.userId = userId;
         }
 
         const session = await NightSession.findOne(query).lean();
@@ -538,8 +491,8 @@ export const getSdrReport = async (req, res) => {
             });
         }
 
-        const profile = await SleepProfile.findOne({ userId: session.userId }).lean() || {};
-        const prior = await NightSession.find({ userId: session.userId, sessionDate: { $lt: session.sessionDate } })
+        const profile = await SleepProfile.findOne({ userId }).lean() || {};
+        const prior = await NightSession.find({ userId, sessionDate: { $lt: session.sessionDate } })
             .sort({ sessionDate: -1 })
             .limit(DEFAULT_CONFIG.refMaxNights + 5)
             .select(REPORT_FIELDS)
@@ -594,16 +547,13 @@ export const saveSubjectiveEvaluation = async (req, res) => {
             notes
         } = req.body;
 
-        let query = {};
+        const query = { userId };
         if (/^\d{4}-\d{2}-\d{2}$/.test(idOrDate)) {
             query.sessionDate = idOrDate;
         } else if (mongoose.Types.ObjectId.isValid(idOrDate)) {
             query._id = idOrDate;
         } else {
             query.sessionId = idOrDate;
-        }
-        if (req.user.role !== 'admin') {
-            query.userId = userId;
         }
 
         const normRestfulness = Number(restfulness ?? restfulnessScore) || undefined;
@@ -689,6 +639,16 @@ export const seedNormativeSample = async (req, res) => {
                 durationMs: p.durationMs
             }));
 
+            const durationMinutes = Math.round((end.getTime() - startMs) / 60000);
+            const profile = await SleepProfile.findOne({ userId }).lean() || {};
+            const evalRes = evaluateEinsdreamScore({
+                startTime: start,
+                endTime: end,
+                sleepSummary: { durationMinutes },
+                correlatedEvents: soundEvents,
+                baselineProfile: profile
+            });
+
             const session = await NightSession.findOneAndUpdate(
                 { userId, sessionDate: dateStr },
                 {
@@ -700,6 +660,11 @@ export const seedNormativeSample = async (req, res) => {
                     totalDurationMs: end.getTime() - start.getTime(),
                     status: 'completed',
                     healthSource: 'standalone_acoustic',
+                    sleepSummary: { durationMinutes, sleepEfficiency: evalRes.sleepBreakdown?.sleepEfficiency ?? 92 },
+                    sleepBreakdown: evalRes.sleepBreakdown,
+                    einsdreamScore: evalRes.einsdreamScore,
+                    dimensions: evalRes.dimensions,
+                    snoreMetrics: evalRes.snoreMetrics,
                     soundEvents,
                     correlatedEvents: soundEvents,
                     pauseIntervals,
@@ -707,6 +672,12 @@ export const seedNormativeSample = async (req, res) => {
                     summary: {
                         snoreCount: soundEvents.filter(e => e.eventType === 'snore').length,
                         coughCount: soundEvents.filter(e => e.eventType === 'cough').length,
+                        totalPausedMinutes: pauseIntervals.length ? 30 : 0
+                    },
+                    nightSummary: {
+                        totalAudioEvents: soundEvents.length,
+                        totalSnoreEvents: soundEvents.filter(e => e.eventType === 'snore').length,
+                        totalCoughEvents: soundEvents.filter(e => e.eventType === 'cough').length,
                         totalPausedMinutes: pauseIntervals.length ? 30 : 0
                     },
                     syncedFromMobile: true,
@@ -729,12 +700,12 @@ export const seedNormativeSample = async (req, res) => {
 };
 
 /**
- * Get Night Session by ID
+ * Get Night Session by ID (strictly owner only)
  */
 export const getNightSessionById = async (req, res) => {
     try {
         const { id } = req.params;
-        const session = await NightSession.findById(id)
+        const session = await NightSession.findOne({ _id: id, userId: req.user.userId })
             .populate('audioEvents')
             .lean();
 
@@ -938,9 +909,7 @@ export const deleteNightSession = async (req, res) => {
     try {
         const { id } = req.params;
         const query = mongoose.Types.ObjectId.isValid(id) ? { _id: id } : { sessionId: id };
-        if (req.user.role !== 'admin') {
-            query.userId = req.user.userId;
-        }
+        query.userId = req.user.userId;
         const deleted = await NightSession.findOneAndDelete(query);
         if (!deleted) {
             return res.status(404).json({ message: 'Sesión nocturna no encontrada' });

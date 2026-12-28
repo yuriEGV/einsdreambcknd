@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import NightSession from '../src/models/NightSession.js';
 import AudioSession from '../src/models/AudioSession.js';
 
@@ -70,4 +72,12 @@ test('NightSession conserva los campos enviados desde el móvil (score, snoreMet
     assert.equal(doc.isDualSession, true);
     assert.equal(doc.quality, 'Insuficiente');
     assert.equal(doc.subjective.perceivedQualityScore, 4);
+});
+
+test('privacidad estricta: ningún controlador de sueño o audio omite userId según role=admin', () => {
+    for (const file of ['nightSessionController.js', 'uploadController.js', 'adminController.js']) {
+        const src = fs.readFileSync(path.join(process.cwd(), 'src', 'controllers', file), 'utf8');
+        assert.equal(src.includes("role !== 'admin'"), false, `${file} no debe saltar filtro de usuario para admin`);
+        assert.equal(src.includes("role === 'admin'"), false, `${file} no debe exponer datos de otros usuarios a admin`);
+    }
 });

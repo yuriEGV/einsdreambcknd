@@ -124,7 +124,7 @@ jobs:
           print('ZIP structure OK,', len(names), 'entries')
           PY
 
-      - name: Publish APK to GitHub Release (stable download URL)
+      - name: Publish APK to Vercel Static CDN (public/) & GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -132,6 +132,17 @@ jobs:
           cp build/einsdream-mobile.apk "build/einsdream-mobile-v${VERSION}.apk"
           (cd build && sha256sum einsdream-mobile.apk | tee SHA256SUMS.txt)
           SHA=$(cut -d' ' -f1 build/SHA256SUMS.txt)
+
+          # Keep a single clean APK in public/ (66 MB, < 100 MB Vercel static limit)
+          rm -f public/einsdream-mobile-v*.apk public/*.idsig
+          cp build/einsdream-mobile.apk public/einsdream-mobile.apk
+          sed -i "s/einsdream-mobile-v[^\"]*\\.apk/einsdream-mobile-v${VERSION}.apk/g" vercel.json
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add public/einsdream-mobile.apk vercel.json
+          git commit --allow-empty -m "chore(apk): update einsdream-mobile.apk v${VERSION} [skip actions]"
+          git push origin main
+
           gh release delete "$RELEASE_TAG" --cleanup-tag --yes || true
           gh release create "$RELEASE_TAG" \
             build/einsdream-mobile.apk \

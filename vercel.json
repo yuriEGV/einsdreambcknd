@@ -2,11 +2,42 @@
     "version": 2,
     "builds": [
         {
+            "src": "public/**",
+            "use": "@vercel/static"
+        },
+        {
             "src": "src/server.js",
-            "use": "@vercel/node"
+            "use": "@vercel/node",
+            "config": {
+                "excludeFiles": "{public/**,mobile-app/**,scripts/**,uploads/**,test/**}"
+            }
         }
     ],
     "routes": [
+        {
+            "src": "^/download/apk(?:/.*)?$",
+            "dest": "/public/einsdream-mobile.apk",
+            "headers": {
+                "Content-Type": "application/vnd.android.package-archive",
+                "Content-Disposition": "attachment; filename=\"einsdream-mobile-v2.9.13.apk\"",
+                "Cache-Control": "public, max-age=0, must-revalidate",
+                "Access-Control-Allow-Origin": "*"
+            }
+        },
+        {
+            "src": "^/public/einsdream-mobile.*\\.apk$",
+            "dest": "/public/einsdream-mobile.apk",
+            "headers": {
+                "Content-Type": "application/vnd.android.package-archive",
+                "Content-Disposition": "attachment; filename=\"einsdream-mobile-v2.9.13.apk\"",
+                "Cache-Control": "public, max-age=0, must-revalidate",
+                "Access-Control-Allow-Origin": "*"
+            }
+        },
+        {
+            "src": "^/public/(.*)$",
+            "dest": "/public/$1"
+        },
         {
             "src": "/(.*)",
             "dest": "src/server.js"
