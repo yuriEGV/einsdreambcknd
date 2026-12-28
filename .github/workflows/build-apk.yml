@@ -9,9 +9,13 @@ on:
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
 
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
 jobs:
   build-apk:
-    name: Build Einsdream APK v2.9.12
+    name: Build Einsdream APK
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -19,105 +23,128 @@ jobs:
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      BUILD_TOOLS_VERSION: '35.0.0'
+      BASE_APK: scripts/base/einsdream-base.apk
+      RELEASE_TAG: apk-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+
+      - name: Read version from mobile-app/app.json
+        id: ver
+        run: |
+          VERSION=$(node -p "require('./mobile-app/app.json').expo.version")
+          CODE=$(node -p "require('./mobile-app/app.json').expo.android.versionCode")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "Building Einsdream v$VERSION (versionCode $CODE)"
 
       - name: Setup Node.js 20 LTS
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
+          cache: npm
+          cache-dependency-path: mobile-app/package-lock.json
 
       - name: Install dependencies
         working-directory: mobile-app
-        run: |
-          npm install
+        run: npm install --no-audit --no-fund
 
-      - name: Bundle Official Expo Hermes Bytecode v2.9.12
+      - name: Bundle Hermes bytecode
         working-directory: mobile-app
         run: |
-          mkdir -p ../public/assets
-
-          # Generate Hermes bytecode bundle with official Expo CLI (babel-preset-expo included)
+          mkdir -p ../build
           npx expo export:embed \
             --platform android \
             --dev false \
-            --bundle-output ../public/assets/index.android.bundle \
+            --bundle-output ../build/index.android.bundle \
             --bytecode
+          ls -lh ../build/index.android.bundle
+          od -t x1 -N 8 ../build/index.android.bundle
+          test -s ../build/index.android.bundle
 
-          echo "=== Bundle verification ==="
-          ls -lh ../public/assets/index.android.bundle
-          od -t x1 -N 8 ../public/assets/index.android.bundle
-
-          # Verify bundle was generated
-          test -s ../public/assets/index.android.bundle
-
-      - name: Inject Hermes Bytecode into APK & Re-sign with apksigner
+      - name: Ensure Android build-tools ${{ env.BUILD_TOOLS_VERSION }}
         run: |
-          BUILD_TOOLS=$(find $ANDROID_HOME/build-tools -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
-          echo "Using Android build-tools: $BUILD_TOOLS"
+          if [ ! -d "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$BUILD_TOOLS_VERSION"
+          fi
+          ls "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
 
-          cd public
-          
-          # 1. Update assets/index.android.bundle inside APK UNCOMPRESSED (-0) for Hermes mmap
-          zip -0 -u einsdream-mobile.apk assets/index.android.bundle
-          
-          # Verify bundle is stored uncompressed
-          python3 -c "import zipfile; z=zipfile.ZipFile('einsdream-mobile.apk'); e=z.getinfo('assets/index.android.bundle'); print('Bundle compressed:', e.compress_size, 'raw:', e.file_size); assert e.compress_size == e.file_size, 'Bundle must be uncompressed for Hermes mmap!'"
-
-          # 2. Patch AndroidManifest.xml and app.config to version 2.4.0
-          python3 ../scripts/patch_apk_metadata.py einsdream-mobile.apk
-
-          # 3. Assert critical Kotlin coroutines services are intact
-          python3 -c "import zipfile; z=zipfile.ZipFile('einsdream-mobile.apk'); assert 'META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory' in z.namelist(), 'CRITICAL: MainDispatcherFactory missing!'"
-
-          # 3. Remove old signature files ONLY (never touch META-INF/services!)
-          zip -d einsdream-mobile.apk "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" 2>/dev/null || true
-          
-          # 4. Use permanent keystore to guarantee consistent signatures for update-in-place
-          cp ../scripts/debug.keystore debug.keystore
-          
-          # 5. Zipalign
-          "$BUILD_TOOLS/zipalign" -f -v 4 einsdream-mobile.apk einsdream-mobile-aligned.apk
-          
-          # 6. Sign
-          "$BUILD_TOOLS/apksigner" sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android --out einsdream-mobile.apk einsdream-mobile-aligned.apk
-          
-          # 7. Final verification
-          "$BUILD_TOOLS/apksigner" verify -v einsdream-mobile.apk
-          python3 -c "import zipfile; z=zipfile.ZipFile('einsdream-mobile.apk'); assert 'META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory' in z.namelist(), 'CRITICAL: MainDispatcherFactory was lost after signing!'"
-          
-          # 8. Cleanup
-          rm -f debug.keystore einsdream-mobile-aligned.apk
-          rm -rf assets
-          
-          echo "=== Final APK ==="
-          ls -lh einsdream-mobile.apk
-
-      - name: Commit & Push new APK to repository
+      - name: Assemble clean APK (always from the pristine base)
         run: |
-          git config user.name "github-actions[bot]"
-          # Clean up any older versioned APKs so repo stays well under Vercel 250MB limit
-          rm -f public/einsdream-mobile-v*.apk
-          # Copy versioned copy
-          cp public/einsdream-mobile.apk public/einsdream-mobile-v2.9.12.apk
-          git add -A public/
-          # Always commit (--allow-empty handles case where binary is identical)
-          git commit --allow-empty -m "chore(apk): update einsdream-mobile.apk Hermes bytecode v2.9.12 [skip actions]"
-          git push origin main
+          python3 scripts/finalize_apk.py \
+            --base "$BASE_APK" \
+            --out build/unsigned.apk \
+            --bundle build/index.android.bundle \
+            --version-name "${{ steps.ver.outputs.version }}" \
+            --version-code "${{ steps.ver.outputs.code }}"
+
+      - name: Zipalign (16 KB) and sign (v1 + v2 + v3)
+        run: |
+          BT="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
+          cp scripts/debug.keystore build/signing.keystore
+          # 16 KB page alignment of uncompressed .so files (Android 15+ / 16 KB devices)
+          "$BT/zipalign" -P 16 -f -v 4 build/unsigned.apk build/aligned.apk > /dev/null
+          "$BT/apksigner" sign \
+            --ks build/signing.keystore --ks-pass pass:android --key-pass pass:android \
+            --min-sdk-version 24 \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --out build/einsdream-mobile.apk build/aligned.apk
+          rm -f build/signing.keystore build/aligned.apk build/unsigned.apk build/*.idsig
+
+      - name: Verify APK (hard gates)
+        run: |
+          BT="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
+          APK=build/einsdream-mobile.apk
+          "$BT/zipalign" -c -P 16 -v 4 "$APK" | tail -n 1
+
+          # v1 must be explicitly checked (apksigner skips it when minSdk >= 24)
+          OUT=$("$BT/apksigner" verify --min-sdk-version 23 -v --print-certs "$APK")
+          echo "$OUT" | head -n 12
+          echo "$OUT" | grep -q "Verified using v1 scheme (JAR signing): true"
+          echo "$OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+          echo "$OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
+
+          BADGING=$("$BT/aapt2" dump badging "$APK")
+          echo "$BADGING" | head -n 4
+          echo "$BADGING" | grep -q "name='cl.einsdream.mobile' versionCode='${{ steps.ver.outputs.code }}' versionName='${{ steps.ver.outputs.version }}'"
+          echo "$BADGING" | grep -q "minSdkVersion:'24'"
+
+          python3 - <<'PY'
+          import zipfile
+          z = zipfile.ZipFile('build/einsdream-mobile.apk')
+          assert z.testzip() is None, 'corrupt zip'
+          names = z.namelist()
+          assert len(names) == len(set(names)), 'duplicate zip entries'
+          b = z.getinfo('assets/index.android.bundle'); assert b.compress_type == 0, 'bundle must be STORED'
+          r = z.getinfo('resources.arsc'); assert r.compress_type == 0, 'resources.arsc must be STORED'
+          assert 'META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory' in names
+          print('ZIP structure OK,', len(names), 'entries')
+          PY
+
+      - name: Publish APK to GitHub Release (stable download URL)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          cp build/einsdream-mobile.apk "build/einsdream-mobile-v${VERSION}.apk"
+          (cd build && sha256sum einsdream-mobile.apk | tee SHA256SUMS.txt)
+          SHA=$(cut -d' ' -f1 build/SHA256SUMS.txt)
+          gh release delete "$RELEASE_TAG" --cleanup-tag --yes || true
+          gh release create "$RELEASE_TAG" \
+            build/einsdream-mobile.apk \
+            "build/einsdream-mobile-v${VERSION}.apk" \
+            build/SHA256SUMS.txt \
+            --target "${{ github.sha }}" \
+            --latest \
+            --title "Einsdream Android v${VERSION}" \
+            --notes "APK Android v${VERSION} (versionCode ${{ steps.ver.outputs.code }}). Requiere Android 7.0+ (API 24). SHA-256: \`${SHA}\`"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: einsdream-mobile-v2.9.12
-          path: public/einsdream-mobile.apk
+          name: einsdream-mobile-v${{ steps.ver.outputs.version }}
+          path: build/einsdream-mobile.apk
           retention-days: 30
